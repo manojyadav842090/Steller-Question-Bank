@@ -1,4 +1,5 @@
 import {
+  cleanPlainExamText,
   coerceVertical,
   EXAM_VERTICAL_OPTIONS,
   ExamVerticalName,
@@ -510,21 +511,118 @@ export async function extractQuestionsFromPdf(
   );
 }
 
-export async function translateMissingLanguages(
-  questions: QuestionRecord[]
+const SAFE_TRANSLATE_BATCH_SIZE = 3;
+
+const COMMON_OPTION_EN_TO_HI: Record<string, string> = {
+  'none of these': 'इनमें से कोई नहीं',
+  'none of the above': 'उपर्युक्त में से कोई नहीं',
+  'all of these': 'ये सभी',
+  'all of the above': 'उपर्युक्त सभी',
+  'cannot be determined': 'निर्धारित नहीं किया जा सकता',
+  "can't be determined": 'निर्धारित नहीं किया जा सकता',
+  'data inadequate': 'आंकड़े अपर्याप्त हैं',
+};
+
+function fallbackTranslateOptionText(enVal: string): string {
+  const clean = cleanPlainExamText(enVal, false);
+  if (!clean) return '';
+  const exactCommon = COMMON_OPTION_EN_TO_HI[clean.toLowerCase()];
+  if (exactCommon) return exactCommon;
+  // Pure numeric / ratio / percentage / currency symbol value (no English letters)
+  if (!/[A-Za-z]/.test(clean)) {
+    return clean;
+  }
+  return '';
+}
+
+function mergeTranslationsIntoQuestions(
+  questions: QuestionRecord[],
+  translations: Record<string, unknown>[]
+): QuestionRecord[] {
+  const translationMap = new Map<number, Record<string, unknown>>();
+  for (const t of translations) {
+    if (typeof t.index === 'number') {
+      translationMap.set(t.index, t);
+    }
+  }
+
+  const questionFields = ['question_en', 'question_hi'] as const;
+  const optionFields = [
+    'opt_a_en',
+    'opt_b_en',
+    'opt_c_en',
+    'opt_d_en',
+    'opt_e_en',
+    'opt_a_hi',
+    'opt_b_hi',
+    'opt_c_hi',
+    'opt_d_hi',
+    'opt_e_hi',
+  ] as const;
+  const solutionFields = ['solution_en', 'solution_hi'] as const;
+
+  return questions.map((original, idx) => {
+    const tr = translationMap.get(idx);
+    const merged: QuestionRecord = { ...original };
+
+    if (tr) {
+      for (const key of questionFields) {
+        if (!merged[key].trim() && typeof tr[key] === 'string' && tr[key].trim()) {
+          merged[key] = cleanPlainExamText(tr[key], true);
+        }
+      }
+      for (const key of optionFields) {
+        if (!merged[key].trim() && typeof tr[key] === 'string' && tr[key].trim()) {
+          merged[key] = cleanPlainExamText(tr[key], false);
+        }
+      }
+      for (const key of solutionFields) {
+        if (!merged[key].trim() && typeof tr[key] === 'string' && tr[key].trim()) {
+          merged[key] = tr[key].trim();
+        }
+      }
+    }
+
+    // Safety net: ensure numeric/common options are never left blank in either language
+    const optPairs = [
+      ['opt_a_en', 'opt_a_hi'],
+      ['opt_b_en', 'opt_b_hi'],
+      ['opt_c_en', 'opt_c_hi'],
+      ['opt_d_en', 'opt_d_hi'],
+      ['opt_e_en', 'opt_e_hi'],
+    ] as const;
+
+    for (const [enKey, hiKey] of optPairs) {
+      if (merged[enKey].trim() && !merged[hiKey].trim()) {
+        const fb = fallbackTranslateOptionText(merged[enKey]);
+        if (fb) merged[hiKey] = fb;
+      } else if (merged[hiKey].trim() && !merged[enKey].trim()) {
+        const cleanHi = cleanPlainExamText(merged[hiKey], false);
+        if (cleanHi && !/[\u0900-\u097F]/.test(cleanHi)) {
+          merged[enKey] = cleanHi;
+        }
+      }
+    }
+
+    return merged;
+  });
+}
+
+async function runSingleTranslationBatch(
+  batch: QuestionRecord[],
+  personalKey: string
 ): Promise<QuestionRecord[]> {
-  const personalKey = getPersonalGeminiApiKey();
   let translations: Record<string, unknown>[] = [];
 
   if (personalKey) {
-    translations = await translateMissingLanguagesDirect(personalKey, questions);
+    translations = await translateMissingLanguagesDirect(personalKey, batch);
   } else {
     let response: Response;
     try {
       response = await fetch('/api/gemini/translate-missing', {
         method: 'POST',
         headers: buildGeminiHeaders(),
-        body: JSON.stringify({ questions }),
+        body: JSON.stringify({ questions: batch }),
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -541,42 +639,47 @@ export async function translateMissingLanguages(
       : [];
   }
 
-  const translationMap = new Map<number, Record<string, unknown>>();
-  for (const t of translations) {
-    if (typeof t.index === 'number') {
-      translationMap.set(t.index, t);
+  return mergeTranslationsIntoQuestions(batch, translations);
+}
+
+function isFatalApiKeyOrQuotaError(err: unknown): boolean {
+  if (!(err instanceof GeminiApiError)) return false;
+  return (
+    err.status === 401 ||
+    err.status === 403 ||
+    err.status === 429 ||
+    err.code === 'API_KEY_REQUIRED' ||
+    err.code === 'INVALID_API_KEY' ||
+    err.code === 'QUOTA_EXCEEDED'
+  );
+}
+
+export async function translateMissingLanguages(
+  questions: QuestionRecord[]
+): Promise<QuestionRecord[]> {
+  if (questions.length === 0) return [];
+  const personalKey = getPersonalGeminiApiKey();
+
+  const results: QuestionRecord[] = [];
+  for (let i = 0; i < questions.length; i += SAFE_TRANSLATE_BATCH_SIZE) {
+    const batch = questions.slice(i, i + SAFE_TRANSLATE_BATCH_SIZE);
+    try {
+      const translatedBatch = await runSingleTranslationBatch(batch, personalKey);
+      results.push(...translatedBatch);
+    } catch (batchErr: unknown) {
+      if (isFatalApiKeyOrQuotaError(batchErr) || batch.length === 1) {
+        throw batchErr;
+      }
+      // If a multi-question batch failed (e.g. JSON truncation / transient error),
+      // automatically retry each question 1-by-1 so every question succeeds cleanly!
+      for (const singleQ of batch) {
+        const [translatedOne] = await runSingleTranslationBatch([singleQ], personalKey);
+        results.push(translatedOne);
+      }
     }
   }
 
-  const bilingualKeys = [
-    'question_en',
-    'question_hi',
-    'opt_a_en',
-    'opt_b_en',
-    'opt_c_en',
-    'opt_d_en',
-    'opt_e_en',
-    'opt_a_hi',
-    'opt_b_hi',
-    'opt_c_hi',
-    'opt_d_hi',
-    'opt_e_hi',
-    'solution_en',
-    'solution_hi',
-  ] as const;
-
-  return questions.map((original, idx) => {
-    const tr = translationMap.get(idx);
-    if (!tr) return original;
-
-    const merged: QuestionRecord = { ...original };
-    for (const key of bilingualKeys) {
-      if (!merged[key].trim() && typeof tr[key] === 'string' && tr[key].trim()) {
-        merged[key] = tr[key].trim();
-      }
-    }
-    return merged;
-  });
+  return results;
 }
 
 export async function generateAiChartMarkup(

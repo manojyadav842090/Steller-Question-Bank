@@ -578,7 +578,7 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
 
       let translatedCount = 0;
       if (missingSubset.length > 0) {
-        const CHUNK_SIZE = 25;
+        const CHUNK_SIZE = 3;
         const totalChunks = Math.ceil(missingSubset.length / CHUNK_SIZE);
 
         for (let c = 0; c < totalChunks; c++) {
@@ -586,14 +586,12 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
           const chunk = missingSubset.slice(start, start + CHUNK_SIZE);
           const chunkIdx = missingIndices.slice(start, start + CHUNK_SIZE);
 
-          const chunkPct = 62 + Math.round(((c + 0.5) / totalChunks) * 22);
+          const chunkPct = 60 + Math.round(((c + 0.5) / totalChunks) * 26);
           setPipelineState({
             active: true,
             stepIndex: 2,
             progress: chunkPct,
-            statusText: `Translating ${missingSubset.length} question${
-              missingSubset.length === 1 ? '' : 's'
-            } into proper Hindi (${Math.min(
+            statusText: `Translating questions, options & solutions into Hindi (${Math.min(
               start + chunk.length,
               missingSubset.length
             )}/${missingSubset.length})...`,
@@ -622,17 +620,16 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
                 translateErr,
                 'Step 3 Hindi translation paused due to API key limit.'
               );
-            } else {
-              const exactTranslateMsg =
-                translateErr instanceof Error && translateErr.message.trim()
-                  ? translateErr.message.trim()
-                  : 'Unknown translation error';
-              onNotify(
-                'error',
-                `Step 3 Hindi translation skipped: ${exactTranslateMsg}`
-              );
+              break;
             }
-            break;
+            const exactTranslateMsg =
+              translateErr instanceof Error && translateErr.message.trim()
+                ? translateErr.message.trim()
+                : 'Unknown translation error';
+            onNotify(
+              'error',
+              `Step 3 Hindi translation warning (batch ${c + 1}/${totalChunks}): ${exactTranslateMsg}`
+            );
           }
         }
       } else {

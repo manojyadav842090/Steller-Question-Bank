@@ -10,6 +10,7 @@ import {
   SUBJECT_OPTIONS,
   TARGET_EXAMS_OPTIONS,
   USAGE_CHANNEL_OPTIONS,
+  cleanPlainExamText,
   isSafeHttpUrl,
   normalizeQuestionRecord,
 } from '../types/question';
@@ -314,6 +315,14 @@ async function callGeminiDirectRest(
       );
     }
 
+    if (candidate?.finishReason === 'MAX_TOKENS') {
+      throw new GeminiApiError(
+        `Gemini output reached token limit (${context}, finishReason: MAX_TOKENS). Retrying with a smaller batch...`,
+        502,
+        'MAX_TOKENS'
+      );
+    }
+
     return text;
   }
 
@@ -535,7 +544,7 @@ export async function extractQuestionsFromPdfDirect(
     extraNote ? `Additional Editor Instructions: ${extraNote}` : '',
     '',
     'Extraction Rules:',
-    '1. Preserve exact mathematical expressions, symbols, fractions, currency (Rs. / ₹), tables, and punctuation.',
+    '1. Preserve exact mathematical expressions, symbols, fractions, currency (Rs. / ₹), tables, and punctuation. STRICT PLAIN TEXT FOR QUESTIONS & OPTIONS: NEVER output <br>, <p>, <b>, or ANY HTML tags inside question_en, question_hi, or opt_a..opt_e — use plain text with real newline characters (\\n) only! HTML tags (<br>, <b>, <table>) are ONLY allowed inside solution_en and solution_hi.',
     '2. SCQ vs Comprehension (DI / Puzzle / Caselet / RC) Parent-Child Structure:',
     '   - For standalone Single Choice Questions (SCQ): set parent_id to "" and question_type to "MCQ_5_Opt" (Banking 5-option) or "MCQ_4_Opt" (4-option).',
     '   - For Comprehension / DI / Puzzle / Seating Arrangement / Caselet sets (one common direction/passage/data table followed by multiple sub-questions):',
@@ -587,6 +596,7 @@ export async function extractQuestionsFromPdfDirect(
         },
       ],
       generationConfig: {
+        maxOutputTokens: 32768,
         responseMimeType: 'application/json',
         responseSchema: {
           type: 'OBJECT',
@@ -685,39 +695,82 @@ export async function translateMissingLanguagesDirect(
   personalApiKey: string,
   questions: QuestionRecord[]
 ): Promise<Record<string, unknown>[]> {
-  const compactInput = questions.map((q, idx) => ({
-    index: idx,
-    question_id: String(q.question_id ?? ''),
-    subject: String(q.subject ?? ''),
-    question_en: String(q.question_en ?? ''),
-    question_hi: String(q.question_hi ?? ''),
-    opt_a_en: String(q.opt_a_en ?? ''),
-    opt_b_en: String(q.opt_b_en ?? ''),
-    opt_c_en: String(q.opt_c_en ?? ''),
-    opt_d_en: String(q.opt_d_en ?? ''),
-    opt_e_en: String(q.opt_e_en ?? ''),
-    opt_a_hi: String(q.opt_a_hi ?? ''),
-    opt_b_hi: String(q.opt_b_hi ?? ''),
-    opt_c_hi: String(q.opt_c_hi ?? ''),
-    opt_d_hi: String(q.opt_d_hi ?? ''),
-    opt_e_hi: String(q.opt_e_hi ?? ''),
-    solution_en: String(q.solution_en ?? ''),
-    solution_hi: String(q.solution_hi ?? ''),
-  }));
+  // Temporarily replace embedded base64 <img> tags inside solutions with compact tokens
+  // so Gemini never wastes output tokens or triggers repetition loops on base64 data.
+  const imgTokenMaps: Array<Map<string, string>> = [];
+
+  const protectImages = (text: string, tokenMap: Map<string, string>): string => {
+    if (!text || !text.includes('data:image/')) return text;
+    return text.replace(
+      /<img\b[^>]*src=["']data:image\/[^"']+["'][^>]*\/?>/gi,
+      (match) => {
+        const token = `__STELLAR_SOL_IMG_${tokenMap.size}__`;
+        tokenMap.set(token, match);
+        return token;
+      }
+    );
+  };
+
+  const restoreImages = (text: string, tokenMap: Map<string, string>): string => {
+    let out = text;
+    tokenMap.forEach((origTag, token) => {
+      out = out.split(token).join(origTag);
+    });
+    return out;
+  };
+
+  // Build compact translation tasks containing ONLY the pairs that actually need translation
+  const compactTasks = questions.map((q, idx) => {
+    const tokenMap = new Map<string, string>();
+    imgTokenMaps.push(tokenMap);
+
+    const task: Record<string, unknown> = {
+      index: idx,
+      subject: String(q.subject ?? ''),
+    };
+
+    const qEn = cleanPlainExamText(String(q.question_en ?? ''), true);
+    const qHi = cleanPlainExamText(String(q.question_hi ?? ''), true);
+    if (qEn && !qHi) task.translate_to_hi_question = qEn;
+    else if (qHi && !qEn) task.translate_to_en_question = qHi;
+
+    const optKeys = ['a', 'b', 'c', 'd', 'e'] as const;
+    for (const letter of optKeys) {
+      const enVal = cleanPlainExamText(
+        String(q[`opt_${letter}_en` as keyof QuestionRecord] ?? ''),
+        false
+      );
+      const hiVal = cleanPlainExamText(
+        String(q[`opt_${letter}_hi` as keyof QuestionRecord] ?? ''),
+        false
+      );
+      if (enVal && !hiVal) {
+        task[`translate_to_hi_opt_${letter}`] = enVal;
+      } else if (hiVal && !enVal) {
+        task[`translate_to_en_opt_${letter}`] = hiVal;
+      }
+    }
+
+    const solEn = protectImages(String(q.solution_en ?? '').trim(), tokenMap);
+    const solHi = protectImages(String(q.solution_hi ?? '').trim(), tokenMap);
+    if (solEn && !solHi) task.translate_to_hi_solution = solEn;
+    else if (solHi && !solEn) task.translate_to_en_solution = solHi;
+
+    return task;
+  });
 
   const prompt = [
     'You are translating Indian competitive exam (SSC, Banking, Railway, UP State) questions between English and standard exam-grade Hindi (Devanagari script).',
-    'For each item in the input list:',
-    '1. If a field has English text (`*_en`) and the corresponding Hindi field (`*_hi`) is empty, translate it into accurate, natural Indian competitive exam Hindi (Devanagari).',
-    '2. If a field has Hindi text (`*_hi`) and the corresponding English field (`*_en`) is empty, translate it into crisp, exam-grade English.',
-    '3. NEVER overwrite a non-empty field—preserve existing non-empty text verbatim.',
-    '4. If BOTH `opt_e_en` and `opt_e_hi` are empty (e.g., 4-option SSC/Railway question), keep BOTH empty "".',
-    '5. If BOTH `solution_en` and `solution_hi` are empty, keep BOTH empty "".',
-    '6. Keep numbers, mathematical equations, units, symbols, and proper nouns accurate.',
-    '7. If solution_en or solution_hi contains HTML tables (<table class="sol-table">...</table>), inline <svg>...</svg>, <img src="data:image/..." />, or line-break formatting (<br>, <p>, <b>, <ul>, <li>), preserve the exact HTML/SVG structure and EVERY line break (<br>) while translating only visible text. NEVER collapse multi-line calculation steps into a single paragraph—keep each calculation step on its own separate line using <br>.',
+    'Each input object lists ONLY the missing target fields to translate (keys starting with `translate_to_hi_*` need Hindi output in `*_hi`; keys starting with `translate_to_en_*` need English output in `*_en`).',
+    'STRICT RULES:',
+    '1. For `translate_to_hi_question` -> output accurate exam-grade Hindi in `question_hi`. For `translate_to_en_question` -> output crisp English in `question_en`.',
+    '2. MANDATORY OPTION TRANSLATION: For every `translate_to_hi_opt_a..e` -> output Hindi in `opt_a_hi..opt_e_hi` (and `translate_to_en_opt_a..e` -> `opt_a_en..opt_e_en`). Translate option text/units accurately (e.g., "None of these" -> "इनमें से कोई नहीं", "Cannot be determined" -> "निर्धारित नहीं किया जा सकता", "25 km/h" -> "25 किमी/घंटा", "Rs. 1,200" -> "₹ 1,200", "45 minutes" -> "45 मिनट"). If an option is a pure number/ratio/percentage (e.g. "680", "45%", "3:4"), STILL copy that exact value into the target option field—NEVER leave it blank!',
+    '3. For `translate_to_hi_solution` -> output Hindi in `solution_hi` (and `translate_to_en_solution` -> `solution_en`). Keep solutions concise, preserve HTML tables (`<table class="sol-table">`), inline `<svg>`, `__STELLAR_SOL_IMG_*__` tokens, and line breaks (`<br>`) with each calculation step on its own line.',
+    '4. NO HTML TAGS IN QUESTIONS OR OPTIONS: NEVER output `<br>`, `<p>`, `<b>`, or ANY HTML tags inside `question_en`, `question_hi`, or `opt_a..opt_e`! Use plain text with standard `\\n` newlines only.',
+    '5. Leave fields that were NOT requested for translation as empty string "". Keep output concise and never repeat text.',
     '',
-    'Input Questions JSON:',
-    JSON.stringify(compactInput),
+    'Translation Tasks JSON:',
+    JSON.stringify(compactTasks),
   ].join('\n');
 
   const rawText = await callGeminiDirectRest(
@@ -725,6 +778,9 @@ export async function translateMissingLanguagesDirect(
     {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       generationConfig: {
+        temperature: 0.1,
+        maxOutputTokens: 8192,
+        thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: 'application/json',
         responseSchema: {
           type: 'OBJECT',
@@ -766,7 +822,37 @@ export async function translateMissingLanguagesDirect(
     'bilingual translation'
   );
 
-  return Array.isArray(parsed.translations) ? parsed.translations : [];
+  const list = Array.isArray(parsed.translations) ? parsed.translations : [];
+  return list.map((item) => {
+    const idx = typeof item.index === 'number' ? item.index : -1;
+    const tokenMap =
+      idx >= 0 && idx < imgTokenMaps.length
+        ? imgTokenMaps[idx]
+        : new Map<string, string>();
+    return {
+      ...item,
+      question_en: cleanPlainExamText(String(item.question_en ?? ''), true),
+      question_hi: cleanPlainExamText(String(item.question_hi ?? ''), true),
+      opt_a_en: cleanPlainExamText(String(item.opt_a_en ?? ''), false),
+      opt_b_en: cleanPlainExamText(String(item.opt_b_en ?? ''), false),
+      opt_c_en: cleanPlainExamText(String(item.opt_c_en ?? ''), false),
+      opt_d_en: cleanPlainExamText(String(item.opt_d_en ?? ''), false),
+      opt_e_en: cleanPlainExamText(String(item.opt_e_en ?? ''), false),
+      opt_a_hi: cleanPlainExamText(String(item.opt_a_hi ?? ''), false),
+      opt_b_hi: cleanPlainExamText(String(item.opt_b_hi ?? ''), false),
+      opt_c_hi: cleanPlainExamText(String(item.opt_c_hi ?? ''), false),
+      opt_d_hi: cleanPlainExamText(String(item.opt_d_hi ?? ''), false),
+      opt_e_hi: cleanPlainExamText(String(item.opt_e_hi ?? ''), false),
+      solution_en: sanitizeClientSolutionHtml(
+        restoreImages(String(item.solution_en ?? ''), tokenMap),
+        45000
+      ),
+      solution_hi: sanitizeClientSolutionHtml(
+        restoreImages(String(item.solution_hi ?? ''), tokenMap),
+        45000
+      ),
+    };
+  });
 }
 
 export interface DirectGenerateChartParams {

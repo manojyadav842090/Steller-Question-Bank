@@ -580,6 +580,52 @@ export function createEmptyQuestion(
   return { ...base, ...overrides };
 }
 
+/**
+ * Strips stray HTML tags (like <br>, <p>, <b>) and decodes common HTML entities
+ * from plain-text exam fields (question_en, question_hi, opt_a..opt_e).
+ * Converts line-break tags to real newlines for questions/passages or spaces for options.
+ */
+export function cleanPlainExamText(
+  raw: string,
+  preserveNewlines = true
+): string {
+  if (!raw) return '';
+  let text = String(raw);
+
+  // Convert explicit HTML line breaks & block separators into clean newlines or spaces
+  const sep = preserveNewlines ? '\n' : ' ';
+  text = text
+    .replace(/<\s*br\s*\/?\s*>/gi, sep)
+    .replace(/<\/\s*(?:p|div|li|tr|h[1-6])\s*>\s*<\s*(?:p|div|li|tr|h[1-6])\b[^>]*>/gi, sep)
+    .replace(/<\/\s*(?:p|div|li|tr|h[1-6])\s*>/gi, sep)
+    .replace(/<\s*(?:p|div|li|ul|ol|span|b|strong|i|em|u|font|h[1-6])\b[^>]*>/gi, '')
+    .replace(/<\/\s*(?:ul|ol|span|b|strong|i|em|u|font)\s*>/gi, '');
+
+  // Decode common HTML entities
+  text = text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&ndash;/gi, '–')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&times;/gi, '×')
+    .replace(/&divide;/gi, '÷');
+
+  if (preserveNewlines) {
+    return text
+      .replace(/\r\n?/g, '\n')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n[ \t]+/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  return text.replace(/\s+/g, ' ').trim();
+}
+
 export function normalizeQuestionRecord(
   raw: Partial<Record<string, unknown>>
 ): QuestionRecord {
@@ -599,6 +645,20 @@ export function normalizeQuestionRecord(
     const val = raw[col];
     rec[col] = val === undefined || val === null ? '' : String(val).trim();
   }
+
+  // Strip any stray <br> or HTML tags from plain-text question stems and options
+  rec.question_en = cleanPlainExamText(rec.question_en, true);
+  rec.question_hi = cleanPlainExamText(rec.question_hi, true);
+  rec.opt_a_en = cleanPlainExamText(rec.opt_a_en, false);
+  rec.opt_b_en = cleanPlainExamText(rec.opt_b_en, false);
+  rec.opt_c_en = cleanPlainExamText(rec.opt_c_en, false);
+  rec.opt_d_en = cleanPlainExamText(rec.opt_d_en, false);
+  rec.opt_e_en = cleanPlainExamText(rec.opt_e_en, false);
+  rec.opt_a_hi = cleanPlainExamText(rec.opt_a_hi, false);
+  rec.opt_b_hi = cleanPlainExamText(rec.opt_b_hi, false);
+  rec.opt_c_hi = cleanPlainExamText(rec.opt_c_hi, false);
+  rec.opt_d_hi = cleanPlainExamText(rec.opt_d_hi, false);
+  rec.opt_e_hi = cleanPlainExamText(rec.opt_e_hi, false);
 
   rec.exam_vertical = coerceVertical(rec.exam_vertical);
   rec.target_exams = coerceTargetExam(rec.target_exams, rec.pyq_source);
