@@ -96,9 +96,16 @@ async function parseBackendGeminiResponse(
         payload = parsed as Record<string, unknown>;
       }
     } catch {
+      if (response.status === 413) {
+        throw new GeminiApiError(
+          `File is too large for the server upload limit during ${actionLabel} (HTTP 413). Please upload a smaller PDF (under 3 MB) or split it into smaller page batches.`,
+          413,
+          'PAYLOAD_TOO_LARGE'
+        );
+      }
       if (response.status === 404 || isHtmlPayload(rawText)) {
         throw new GeminiApiError(
-          `Backend Gemini API endpoint is unavailable for ${actionLabel} (HTTP ${response.status} ${response.statusText || 'Not Found'}). Please ensure the app server is running.`,
+          `Backend Gemini API endpoint is unavailable for ${actionLabel} (HTTP ${response.status} ${response.statusText || 'Not Found'}). Please ensure the latest deployment with /api serverless routes is live.`,
           response.status || 502,
           'SERVER_UNAVAILABLE'
         );
