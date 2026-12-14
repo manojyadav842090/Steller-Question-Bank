@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -277,6 +277,35 @@ function parseGeminiError(
   return { status: safeHttpStatus, message, retryable };
 }
 
+function adaptConfigForModel(
+  model: string,
+  rawConfig?: Parameters<GoogleGenAI['models']['generateContent']>[0]['config']
+): Parameters<GoogleGenAI['models']['generateContent']>[0]['config'] {
+  if (!rawConfig) return rawConfig;
+  const config = { ...rawConfig };
+
+  if (model.startsWith('gemini-4-')) {
+    // Gemini 4 models reject deprecated sampling params and thinkingBudget
+    delete config.temperature;
+    delete config.topP;
+    delete config.topK;
+    delete config.candidateCount;
+    if (config.thinkingConfig && 'thinkingBudget' in config.thinkingConfig) {
+      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+    }
+  } else if (model.startsWith('gemini-3.5-') || model.startsWith('gemini-3-')) {
+    if (config.thinkingConfig && 'thinkingBudget' in config.thinkingConfig) {
+      config.thinkingConfig = {
+        thinkingLevel: model.includes('flash-lite')
+          ? ThinkingLevel.MINIMAL
+          : ThinkingLevel.LOW,
+      };
+    }
+  }
+
+  return config;
+}
+
 async function generateContentWithRetry(
   ai: GoogleGenAI,
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
@@ -292,7 +321,6 @@ async function generateContentWithRetry(
     : [
         GEMINI_MODEL,
         GEMINI_FALLBACK_MODEL,
-        PERSONAL_KEY_GEMINI_MODEL,
         GEMINI_MODEL,
       ];
   let lastError: unknown = null;
@@ -302,6 +330,7 @@ async function generateContentWithRetry(
     try {
       const response = await ai.models.generateContent({
         ...params,
+        config: adaptConfigForModel(model, params.config),
         model,
       });
       return { response, modelUsed: model };
@@ -705,9 +734,9 @@ async function startServer() {
         });
       }
 
-      const cleanBase64 = pdfBase64.includes(',')
-        ? pdfBase64.split(',')[1]
-        : pdfBase64;
+      const cleanBase64 = (
+        pdfBase64.includes(',') ? pdfBase64.split(',')[1] : pdfBase64
+      ).replace(/\s+/g, '');
 
       const vertical =
         typeof defaultVertical === 'string' && EXAM_VERTICAL_ENUM.includes(defaultVertical.trim())
@@ -992,12 +1021,14 @@ async function startServer() {
           parts.push({
             inlineData: {
               mimeType: mimeMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : mimeMatch[1].toLowerCase(),
-              data: mimeMatch[2],
+              data: mimeMatch[2].replace(/\s+/g, ''),
             },
           });
         }
       } else if (typeof pdfBase64 === 'string' && pdfBase64.trim()) {
-        const cleanPdf = pdfBase64.includes(',') ? pdfBase64.split(',')[1] : pdfBase64;
+        const cleanPdf = (
+          pdfBase64.includes(',') ? pdfBase64.split(',')[1] : pdfBase64
+        ).replace(/\s+/g, '');
         parts.push({
           inlineData: {
             mimeType: 'application/pdf',
@@ -1154,40 +1185,60 @@ async function startServer() {
       const compactTasks = questions.map((q: Record<string, unknown>, idx: number) => {
         const tokenMap = new Map<string, string>();
         imgTokenMaps.push(tokenMap);
-        const task: Record<string, unknown> = {
-          index: idx,
-          subject: String(q.subject ?? ''),
-        };
+        const neededFields: string[] = [];
+        const source: Record<string, string> = {};
 
         const qEn = cleanServerPlainText(String(q.question_en ?? ''), true);
         const qHi = cleanServerPlainText(String(q.question_hi ?? ''), true);
-        if (qEn && !qHi) task.translate_to_hi_question = qEn;
-        else if (qHi && !qEn) task.translate_to_en_question = qHi;
+        if (qEn && !qHi) {
+          source.question_en = qEn;
+          neededFields.push('question_hi');
+        } else if (qHi && !qEn) {
+          source.question_hi = qHi;
+          neededFields.push('question_en');
+        }
 
         for (const letter of ['a', 'b', 'c', 'd', 'e'] as const) {
           const enVal = cleanServerPlainText(String(q[`opt_${letter}_en`] ?? ''), false);
           const hiVal = cleanServerPlainText(String(q[`opt_${letter}_hi`] ?? ''), false);
-          if (enVal && !hiVal) task[`translate_to_hi_opt_${letter}`] = enVal;
-          else if (hiVal && !enVal) task[`translate_to_en_opt_${letter}`] = hiVal;
+          if (enVal && !hiVal) {
+            source[`opt_${letter}_en`] = enVal;
+            neededFields.push(`opt_${letter}_hi`);
+          } else if (hiVal && !enVal) {
+            source[`opt_${letter}_hi`] = hiVal;
+            neededFields.push(`opt_${letter}_en`);
+          }
         }
 
         const solEn = protectImages(String(q.solution_en ?? '').trim(), tokenMap);
         const solHi = protectImages(String(q.solution_hi ?? '').trim(), tokenMap);
-        if (solEn && !solHi) task.translate_to_hi_solution = solEn;
-        else if (solHi && !solEn) task.translate_to_en_solution = solHi;
+        if (solEn && !solHi) {
+          source.solution_en = solEn;
+          neededFields.push('solution_hi');
+        } else if (solHi && !solEn) {
+          source.solution_hi = solHi;
+          neededFields.push('solution_en');
+        }
 
-        return task;
+        return {
+          index: idx,
+          subject: String(q.subject ?? ''),
+          needed_fields: neededFields,
+          source,
+        };
       });
 
       const prompt = [
         'You are translating Indian competitive exam (SSC, Banking, Railway, UP State) questions between English and standard exam-grade Hindi (Devanagari script).',
-        'Each input object lists ONLY the missing target fields to translate (`translate_to_hi_*` -> output Hindi in `*_hi`; `translate_to_en_*` -> output English in `*_en`).',
-        'STRICT RULES:',
-        '1. For `translate_to_hi_question` -> accurate exam-grade Hindi in `question_hi`. For `translate_to_en_question` -> crisp English in `question_en`.',
-        '2. MANDATORY OPTION TRANSLATION: For every `translate_to_hi_opt_a..e` -> output Hindi in `opt_a_hi..opt_e_hi` (and vice versa). Translate option words/units cleanly (e.g., "None of these" -> "इनमें से कोई नहीं", "25 km/h" -> "25 किमी/घंटा", "Rs. 1,200" -> "₹ 1,200"). If an option is purely numeric (e.g. "680", "45%", "3:4"), STILL copy that exact value into the target option field—NEVER leave it blank!',
-        '3. For `translate_to_hi_solution` -> output Hindi in `solution_hi` (and vice versa). Preserve HTML tables (`<table class="sol-table">`), inline `<svg>`, `__STELLAR_SOL_IMG_*__` tokens, and line breaks (`<br>`) with each calculation step on its own line.',
-        '4. NO HTML TAGS IN QUESTIONS OR OPTIONS: NEVER output `<br>`, `<p>`, `<b>`, or ANY HTML tags inside `question_en`, `question_hi`, or `opt_a..opt_e`! Use plain text with standard `\\n` newlines only.',
-        '5. Leave unrequested fields as empty string "". Keep output concise and never repeat text.',
+        'For EACH item in `Translation Tasks JSON`:',
+        '- Look at `needed_fields`. You MUST fill EVERY SINGLE field listed in `needed_fields` by translating its counterpart from `source`!',
+        '- For fields NOT listed in `needed_fields`, output empty string `""` (do NOT echo existing source fields back).',
+        '',
+        'MANDATORY RULES:',
+        '1. EVERY OPTION MUST BE TRANSLATED: Whenever `opt_a_hi`, `opt_b_hi`, `opt_c_hi`, `opt_d_hi`, or `opt_e_hi` is in `needed_fields`, you MUST provide a non-empty Hindi value! Translate units and phrases properly (e.g., "10 km/h" -> "10 किमी/घंटा", "15 m/s" -> "15 मी/सेकंड", "Rs. 1,200" -> "₹ 1,200", "25 minutes" -> "25 मिनट", "None of these" -> "इनमें से कोई नहीं", "Cannot be determined" -> "निर्धारित नहीं किया जा सकता"). For pure numbers/ratios/percentages (e.g., "680", "45%", "3:4"), output that exact number/ratio/percentage.',
+        '2. NO HTML TAGS IN QUESTIONS OR OPTIONS: NEVER output `<br>`, `<p>`, `<b>`, or ANY HTML tags inside `question_en`, `question_hi`, or `opt_a..opt_e`! Use plain text with standard `\\n` newlines only.',
+        '3. SOLUTIONS: When `solution_hi` or `solution_en` is in `needed_fields`, keep it concise, preserve HTML tables (`<table class="sol-table">`), inline `<svg>`, `__STELLAR_SOL_IMG_*__` tokens, and line breaks (`<br>`) with each calculation step on its own line.',
+        '4. Never repeat text or add commentary.',
         '',
         'Translation Tasks JSON:',
         JSON.stringify(compactTasks),
@@ -1226,7 +1277,23 @@ async function startServer() {
                       solution_en: { type: Type.STRING },
                       solution_hi: { type: Type.STRING },
                     },
-                    required: ['index'],
+                    required: [
+                      'index',
+                      'question_en',
+                      'question_hi',
+                      'opt_a_en',
+                      'opt_b_en',
+                      'opt_c_en',
+                      'opt_d_en',
+                      'opt_e_en',
+                      'opt_a_hi',
+                      'opt_b_hi',
+                      'opt_c_hi',
+                      'opt_d_hi',
+                      'opt_e_hi',
+                      'solution_en',
+                      'solution_hi',
+                    ],
                   },
                 },
               },
@@ -1236,6 +1303,15 @@ async function startServer() {
         },
         usingPersonalKey
       );
+
+      const finishReason = response.candidates?.[0]?.finishReason;
+      if (finishReason === 'MAX_TOKENS') {
+        throw new GeminiRouteError(
+          'AI output reached token limit during translation (finishReason: MAX_TOKENS). Retrying with a smaller batch...',
+          502,
+          'MAX_TOKENS'
+        );
+      }
 
       const rawText = (response.text ?? '').trim();
       const parsed = safeParseJsonResponse<{

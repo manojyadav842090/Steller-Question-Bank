@@ -9,16 +9,28 @@ import {
 } from '../types/question';
 import { TeamUser, UserRole } from '../types/auth';
 import { DEFAULT_MASTER_SHEETS_URL } from '../config/sheets';
-import {
-  GeminiApiError,
-  GeminiErrorCode,
-  extractQuestionsFromPdfDirect,
-  generateAiChartMarkupDirect,
-  translateMissingLanguagesDirect,
-} from './geminiDirect';
 
-export { GeminiApiError };
-export type { GeminiErrorCode };
+export type GeminiErrorCode =
+  | 'API_KEY_REQUIRED'
+  | 'INVALID_API_KEY'
+  | 'QUOTA_EXCEEDED'
+  | 'SERVICE_BUSY'
+  | 'JSON_PARSE_ERROR'
+  | 'MAX_TOKENS'
+  | 'NETWORK_ERROR'
+  | string;
+
+export class GeminiApiError extends Error {
+  status: number;
+  code?: GeminiErrorCode;
+
+  constructor(message: string, status: number, code?: GeminiErrorCode) {
+    super(message);
+    this.name = 'GeminiApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export const USER_GEMINI_API_KEY_STORAGE = 'user_gemini_api_key';
 
@@ -86,9 +98,9 @@ async function parseBackendGeminiResponse(
     } catch {
       if (response.status === 404 || isHtmlPayload(rawText)) {
         throw new GeminiApiError(
-          `No backend API server detected on this deployment (HTTP ${response.status} ${response.statusText || 'Not Found'}). Click "API Key Required" in the top bar to save your personal Gemini API key and run ${actionLabel} directly from your browser.`,
-          401,
-          'API_KEY_REQUIRED'
+          `Backend Gemini API endpoint is unavailable for ${actionLabel} (HTTP ${response.status} ${response.statusText || 'Not Found'}). Please ensure the app server is running.`,
+          response.status || 502,
+          'SERVER_UNAVAILABLE'
         );
       }
       if (!response.ok) {
@@ -108,9 +120,9 @@ async function parseBackendGeminiResponse(
   if (!response.ok) {
     if (response.status === 404 && !payload.error) {
       throw new GeminiApiError(
-        `No backend API server detected on this deployment (HTTP 404). Click "API Key Required" in the top bar to save your personal Gemini API key and run ${actionLabel} directly.`,
-        401,
-        'API_KEY_REQUIRED'
+        `Backend Gemini API endpoint not found for ${actionLabel} (HTTP 404). Please ensure the app server is running.`,
+        404,
+        'SERVER_UNAVAILABLE'
       );
     }
     const exactMessage =
@@ -481,13 +493,6 @@ export interface GenerateChartResult {
 export async function extractQuestionsFromPdf(
   params: ExtractPdfParams
 ): Promise<QuestionRecord[]> {
-  // When the user has saved a personal Gemini API key in localStorage, call gemini-2.5-flash directly
-  // so PDF extraction works identically on static Vercel Vite builds AND full-stack environments.
-  const personalKey = getPersonalGeminiApiKey();
-  if (personalKey) {
-    return extractQuestionsFromPdfDirect(personalKey, params);
-  }
-
   let response: Response;
   try {
     response = await fetch('/api/gemini/extract-pdf', {
@@ -521,7 +526,42 @@ const COMMON_OPTION_EN_TO_HI: Record<string, string> = {
   'cannot be determined': 'निर्धारित नहीं किया जा सकता',
   "can't be determined": 'निर्धारित नहीं किया जा सकता',
   'data inadequate': 'आंकड़े अपर्याप्त हैं',
+  'both a and b': 'A और B दोनों',
+  'both (a) and (b)': '(A) और (B) दोनों',
+  'neither a nor b': 'न तो A और न ही B',
+  'either a or b': 'या तो A या B',
 };
+
+const EXAM_UNIT_EN_TO_HI: Array<[RegExp, string]> = [
+  [/\bkm\s*\/\s*hr?s?\b/gi, 'किमी/घंटा'],
+  [/\bkmph\b/gi, 'किमी/घंटा'],
+  [/\bm\s*\/\s*sec?s?\b/gi, 'मी/सेकंड'],
+  [/\bm\s*\/\s*s\b/gi, 'मी/सेकंड'],
+  [/\bRs\.?\s*/gi, '₹ '],
+  [/\bINR\s*/gi, '₹ '],
+  [/\brupees\b/gi, 'रुपये'],
+  [/\bkilometers?\b|\bkilometres?\b|\bkm\b/gi, 'किमी'],
+  [/\bmeters?\b|\bmetres?\b/gi, 'मीटर'],
+  [/\bcentimeters?\b|\bcentimetres?\b|\bcm\b/gi, 'सेमी'],
+  [/\bhours?\b|\bhrs?\b/gi, 'घंटे'],
+  [/\bminutes?\b|\bmins?\b/gi, 'मिनट'],
+  [/\bseconds?\b|\bsecs?\b/gi, 'सेकंड'],
+  [/\bdays?\b/gi, 'दिन'],
+  [/\bweeks?\b/gi, 'सप्ताह'],
+  [/\bmonths?\b/gi, 'महीने'],
+  [/\byears?\b|\byrs?\b/gi, 'वर्ष'],
+  [/\bliters?\b|\blitres?\b/gi, 'लीटर'],
+  [/\bkilograms?\b|\bkg\b/gi, 'किग्रा'],
+  [/\bgrams?\b|\bgm\b/gi, 'ग्राम'],
+  [/\bpercent\b|\bper\s+cent\b/gi, '%'],
+  [/\bprofit\b/gi, 'लाभ'],
+  [/\bloss\b/gi, 'हानि'],
+  [/\bmore\b/gi, 'अधिक'],
+  [/\bless\b/gi, 'कम'],
+  [/\bcrores?\b/gi, 'करोड़'],
+  [/\blakhs?\b/gi, 'लाख'],
+  [/\bthousands?\b/gi, 'हज़ार'],
+];
 
 function fallbackTranslateOptionText(enVal: string): string {
   const clean = cleanPlainExamText(enVal, false);
@@ -531,6 +571,16 @@ function fallbackTranslateOptionText(enVal: string): string {
   // Pure numeric / ratio / percentage / currency symbol value (no English letters)
   if (!/[A-Za-z]/.test(clean)) {
     return clean;
+  }
+  // Try deterministic unit replacement (e.g., "10 km/h" -> "10 किमी/घंटा", "Rs. 500" -> "₹ 500")
+  let translated = clean;
+  for (const [pattern, hiUnit] of EXAM_UNIT_EN_TO_HI) {
+    translated = translated.replace(pattern, hiUnit);
+  }
+  translated = translated.replace(/\s+/g, ' ').trim();
+  // Accept fallback if all English words were cleanly converted
+  if (!/[A-Za-z]/.test(translated)) {
+    return translated;
   }
   return '';
 }
@@ -609,35 +659,28 @@ function mergeTranslationsIntoQuestions(
 }
 
 async function runSingleTranslationBatch(
-  batch: QuestionRecord[],
-  personalKey: string
+  batch: QuestionRecord[]
 ): Promise<QuestionRecord[]> {
-  let translations: Record<string, unknown>[] = [];
-
-  if (personalKey) {
-    translations = await translateMissingLanguagesDirect(personalKey, batch);
-  } else {
-    let response: Response;
-    try {
-      response = await fetch('/api/gemini/translate-missing', {
-        method: 'POST',
-        headers: buildGeminiHeaders(),
-        body: JSON.stringify({ questions: batch }),
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new GeminiApiError(
-        `Network error reaching /api/gemini/translate-missing: ${msg}`,
-        0,
-        'NETWORK_ERROR'
-      );
-    }
-
-    const payload = await parseBackendGeminiResponse(response, 'auto-translation');
-    translations = Array.isArray(payload.translations)
-      ? (payload.translations as Record<string, unknown>[])
-      : [];
+  let response: Response;
+  try {
+    response = await fetch('/api/gemini/translate-missing', {
+      method: 'POST',
+      headers: buildGeminiHeaders(),
+      body: JSON.stringify({ questions: batch }),
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new GeminiApiError(
+      `Network error reaching /api/gemini/translate-missing: ${msg}`,
+      0,
+      'NETWORK_ERROR'
+    );
   }
+
+  const payload = await parseBackendGeminiResponse(response, 'auto-translation');
+  const translations = Array.isArray(payload.translations)
+    ? (payload.translations as Record<string, unknown>[])
+    : [];
 
   return mergeTranslationsIntoQuestions(batch, translations);
 }
@@ -658,13 +701,12 @@ export async function translateMissingLanguages(
   questions: QuestionRecord[]
 ): Promise<QuestionRecord[]> {
   if (questions.length === 0) return [];
-  const personalKey = getPersonalGeminiApiKey();
 
   const results: QuestionRecord[] = [];
   for (let i = 0; i < questions.length; i += SAFE_TRANSLATE_BATCH_SIZE) {
     const batch = questions.slice(i, i + SAFE_TRANSLATE_BATCH_SIZE);
     try {
-      const translatedBatch = await runSingleTranslationBatch(batch, personalKey);
+      const translatedBatch = await runSingleTranslationBatch(batch);
       results.push(...translatedBatch);
     } catch (batchErr: unknown) {
       if (isFatalApiKeyOrQuotaError(batchErr) || batch.length === 1) {
@@ -673,7 +715,7 @@ export async function translateMissingLanguages(
       // If a multi-question batch failed (e.g. JSON truncation / transient error),
       // automatically retry each question 1-by-1 so every question succeeds cleanly!
       for (const singleQ of batch) {
-        const [translatedOne] = await runSingleTranslationBatch([singleQ], personalKey);
+        const [translatedOne] = await runSingleTranslationBatch([singleQ]);
         results.push(translatedOne);
       }
     }
@@ -685,11 +727,6 @@ export async function translateMissingLanguages(
 export async function generateAiChartMarkup(
   params: GenerateChartParams
 ): Promise<GenerateChartResult> {
-  const personalKey = getPersonalGeminiApiKey();
-  if (personalKey) {
-    return generateAiChartMarkupDirect(personalKey, params);
-  }
-
   let response: Response;
   try {
     response = await fetch('/api/gemini/generate-chart', {
