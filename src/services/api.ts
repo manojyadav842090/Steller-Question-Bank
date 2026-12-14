@@ -8,19 +8,31 @@ import {
 } from '../types/question';
 import { TeamUser, UserRole } from '../types/auth';
 import { DEFAULT_MASTER_SHEETS_URL } from '../config/sheets';
+import {
+  GeminiApiError,
+  GeminiErrorCode,
+  extractQuestionsFromPdfDirect,
+  generateAiChartMarkupDirect,
+  translateMissingLanguagesDirect,
+} from './geminiDirect';
+
+export { GeminiApiError };
+export type { GeminiErrorCode };
 
 export const USER_GEMINI_API_KEY_STORAGE = 'user_gemini_api_key';
 
 export function getPersonalGeminiApiKey(): string {
   try {
-    return (localStorage.getItem(USER_GEMINI_API_KEY_STORAGE) || '').trim();
+    return (localStorage.getItem(USER_GEMINI_API_KEY_STORAGE) || '')
+      .replace(/[\r\n\t]+/g, '')
+      .trim();
   } catch {
     return '';
   }
 }
 
 export function savePersonalGeminiApiKey(key: string): string {
-  const trimmed = key.trim();
+  const trimmed = key.replace(/[\r\n\t]+/g, '').trim();
   try {
     if (trimmed) {
       localStorage.setItem(USER_GEMINI_API_KEY_STORAGE, trimmed);
@@ -41,25 +53,6 @@ export function clearPersonalGeminiApiKey(): void {
   }
 }
 
-export type GeminiErrorCode =
-  | 'API_KEY_REQUIRED'
-  | 'INVALID_API_KEY'
-  | 'QUOTA_EXCEEDED'
-  | 'SERVICE_BUSY'
-  | string;
-
-export class GeminiApiError extends Error {
-  status: number;
-  code?: GeminiErrorCode;
-
-  constructor(message: string, status: number, code?: GeminiErrorCode) {
-    super(message);
-    this.name = 'GeminiApiError';
-    this.status = status;
-    this.code = code;
-  }
-}
-
 function buildGeminiHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -71,6 +64,68 @@ function buildGeminiHeaders(): Record<string, string> {
   return headers;
 }
 
+function isHtmlPayload(text: string): boolean {
+  const lower = text.trim().toLowerCase();
+  return lower.startsWith('<!doctype html') || lower.startsWith('<html');
+}
+
+async function parseBackendGeminiResponse(
+  response: Response,
+  actionLabel: string
+): Promise<Record<string, unknown>> {
+  const rawText = await response.text();
+  let payload: Record<string, unknown> = {};
+
+  if (rawText.trim()) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object') {
+        payload = parsed as Record<string, unknown>;
+      }
+    } catch {
+      if (response.status === 404 || isHtmlPayload(rawText)) {
+        throw new GeminiApiError(
+          `No backend API server detected on this deployment (HTTP ${response.status} ${response.statusText || 'Not Found'}). Click "API Key Required" in the top bar to save your personal Gemini API key and run ${actionLabel} directly from your browser.`,
+          401,
+          'API_KEY_REQUIRED'
+        );
+      }
+      if (!response.ok) {
+        throw new GeminiApiError(
+          `${actionLabel} failed (HTTP ${response.status} ${response.statusText}): ${rawText.trim().slice(0, 200)}`,
+          response.status
+        );
+      }
+      throw new GeminiApiError(
+        `Invalid non-JSON response during ${actionLabel} (HTTP ${response.status}): ${rawText.trim().slice(0, 180)}`,
+        502,
+        'JSON_PARSE_ERROR'
+      );
+    }
+  }
+
+  if (!response.ok) {
+    if (response.status === 404 && !payload.error) {
+      throw new GeminiApiError(
+        `No backend API server detected on this deployment (HTTP 404). Click "API Key Required" in the top bar to save your personal Gemini API key and run ${actionLabel} directly.`,
+        401,
+        'API_KEY_REQUIRED'
+      );
+    }
+    const exactMessage =
+      (typeof payload.error === 'string' && payload.error.trim()) ||
+      (typeof payload.message === 'string' && payload.message.trim()) ||
+      `${actionLabel} failed (HTTP ${response.status} ${response.statusText || 'Error'})`;
+    throw new GeminiApiError(
+      exactMessage,
+      response.status,
+      typeof payload.code === 'string' ? payload.code : undefined
+    );
+  }
+
+  return payload;
+}
+
 export async function fetchServerHealth(): Promise<{
   ok: boolean;
   hasServerFallbackKey: boolean;
@@ -79,6 +134,10 @@ export async function fetchServerHealth(): Promise<{
   try {
     const res = await fetch('/api/health');
     if (!res.ok) return { ok: false, hasServerFallbackKey: false };
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.toLowerCase().includes('application/json')) {
+      return { ok: false, hasServerFallbackKey: false };
+    }
     const data = (await res.json()) as {
       ok?: boolean;
       hasServerFallbackKey?: boolean;
@@ -94,13 +153,18 @@ export async function fetchServerHealth(): Promise<{
   }
 }
 
-function parseAppsScriptJsonResponse(rawText: string, httpStatus: number): Record<string, unknown> {
+function parseAppsScriptJsonResponse(
+  rawText: string,
+  httpStatus: number
+): Record<string, unknown> {
   const trimmed = (rawText || '').trim();
   if (!trimmed) {
     if (httpStatus >= 200 && httpStatus < 300) {
       return { success: true };
     }
-    throw new Error(`Google Apps Script returned an empty response (HTTP ${httpStatus}).`);
+    throw new Error(
+      `Google Apps Script returned an empty response (HTTP ${httpStatus}).`
+    );
   }
 
   try {
@@ -110,9 +174,12 @@ function parseAppsScriptJsonResponse(rawText: string, httpStatus: number): Recor
     }
     return { success: true, data: parsed };
   } catch {
-    if (trimmed.toLowerCase().includes('<!doctype html') || trimmed.toLowerCase().includes('<html')) {
+    if (
+      trimmed.toLowerCase().includes('<!doctype html') ||
+      trimmed.toLowerCase().includes('<html')
+    ) {
       throw new Error(
-        `Google Apps Script returned an HTML error page (HTTP ${httpStatus}). Ensure the Web App is deployed with access set to "Anyone" and doPost handles this action.`
+        `Google Apps Script returned an HTML error page (HTTP ${httpStatus}). Ensure the Web App is deployed with access set to "Anyone" and handles this action.`
       );
     }
     throw new Error(
@@ -125,7 +192,7 @@ function parseAppsScriptJsonResponse(rawText: string, httpStatus: number): Recor
  * Sends a CORS-safe POST request to Google Apps Script using `text/plain;charset=utf-8`
  * and `JSON.stringify(payload)` so browsers skip CORS preflight blocks.
  * If direct browser fetch fails due to strict iframe network policies, falls back to
- * `/api/sheets/proxy` (which also sends `text/plain;charset=utf-8`).
+ * `/api/sheets/proxy` (when running with the full-stack server).
  */
 async function postToAppsScript(
   scriptUrl: string,
@@ -150,13 +217,12 @@ async function postToAppsScript(
       const errMsg =
         (typeof parsed.error === 'string' && parsed.error) ||
         (typeof parsed.message === 'string' && parsed.message) ||
-        `Google Apps Script request failed (HTTP ${directRes.status}).`;
+        `Google Apps Script request failed (HTTP ${directRes.status} ${directRes.statusText}).`;
       throw new Error(errMsg);
     }
 
     return parsed;
   } catch (directErr: unknown) {
-    // Only fall back to server proxy on network/CORS TypeError; preserve real Apps Script errors
     const isNetworkOrCorsFailure =
       directErr instanceof TypeError ||
       (directErr instanceof Error &&
@@ -190,6 +256,87 @@ async function postToAppsScript(
       return data as Record<string, unknown>;
     }
     return { success: true, data };
+  }
+}
+
+/**
+ * Sends a direct GET request to Google Apps Script (so static Vercel builds work natively),
+ * falling back to `/api/sheets/proxy` only if a strict browser/iframe network error occurs.
+ */
+async function getFromAppsScript(
+  scriptUrl: string,
+  queryParams: Record<string, string>
+): Promise<unknown> {
+  const baseUrl = (scriptUrl || '').trim() || DEFAULT_MASTER_SHEETS_URL;
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid Google Apps Script URL: "${baseUrl}"`);
+  }
+
+  for (const [k, v] of Object.entries(queryParams)) {
+    targetUrl.searchParams.set(k, v);
+  }
+
+  try {
+    const directRes = await fetch(targetUrl.toString(), {
+      method: 'GET',
+      redirect: 'follow',
+    });
+
+    const text = await directRes.text();
+    const trimmed = text.trim();
+
+    if (!directRes.ok) {
+      throw new Error(
+        `Google Apps Script GET failed (HTTP ${directRes.status} ${directRes.statusText}): ${trimmed.slice(0, 180)}`
+      );
+    }
+
+    if (!trimmed) return {};
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      if (isHtmlPayload(trimmed)) {
+        throw new Error(
+          `Google Apps Script returned HTML instead of JSON (HTTP ${directRes.status}). Ensure Web App access is set to "Anyone".`
+        );
+      }
+      throw new Error(
+        `Unexpected non-JSON response from Google Apps Script: ${trimmed.slice(0, 180)}`
+      );
+    }
+  } catch (directErr: unknown) {
+    const isNetworkOrCorsFailure =
+      directErr instanceof TypeError ||
+      (directErr instanceof Error &&
+        /failed to fetch|networkerror|load failed|cors/i.test(directErr.message));
+
+    if (!isNetworkOrCorsFailure) {
+      throw directErr;
+    }
+
+    const proxyRes = await fetch('/api/sheets/proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scriptUrl: baseUrl,
+        method: 'GET',
+        queryParams,
+      }),
+    });
+
+    const proxyPayload = await proxyRes.json().catch(() => ({}));
+    if (!proxyRes.ok) {
+      throw new Error(
+        proxyPayload.error ||
+          (directErr instanceof Error ? directErr.message : '') ||
+          `Failed to query Google Sheet (HTTP ${proxyRes.status}).`
+      );
+    }
+
+    return proxyPayload.data;
   }
 }
 
@@ -262,7 +409,10 @@ export async function loginTeamMember(
 
   if (!hasExplicitSuccess && !hasProfileFields) {
     throw new Error(
-      String(data.message || 'Invalid User ID or Password. Please check your credentials.')
+      String(
+        data.message ||
+          'Invalid User ID or Password. Please check your credentials.'
+      )
     );
   }
 
@@ -330,46 +480,66 @@ export interface GenerateChartResult {
 export async function extractQuestionsFromPdf(
   params: ExtractPdfParams
 ): Promise<QuestionRecord[]> {
-  const response = await fetch('/api/gemini/extract-pdf', {
-    method: 'POST',
-    headers: buildGeminiHeaders(),
-    body: JSON.stringify(params),
-  });
+  // When the user has saved a personal Gemini API key in localStorage, call gemini-2.5-flash directly
+  // so PDF extraction works identically on static Vercel Vite builds AND full-stack environments.
+  const personalKey = getPersonalGeminiApiKey();
+  if (personalKey) {
+    return extractQuestionsFromPdfDirect(personalKey, params);
+  }
 
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
+  let response: Response;
+  try {
+    response = await fetch('/api/gemini/extract-pdf', {
+      method: 'POST',
+      headers: buildGeminiHeaders(),
+      body: JSON.stringify(params),
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
     throw new GeminiApiError(
-      payload.error || `PDF extraction failed (${response.status}).`,
-      response.status,
-      payload.code
+      `Network error reaching /api/gemini/extract-pdf: ${msg}`,
+      0,
+      'NETWORK_ERROR'
     );
   }
 
+  const payload = await parseBackendGeminiResponse(response, 'PDF extraction');
   const rawQuestions = Array.isArray(payload.questions) ? payload.questions : [];
-  return rawQuestions.map((item: Record<string, unknown>) => normalizeQuestionRecord(item));
+  return rawQuestions.map((item: Record<string, unknown>) =>
+    normalizeQuestionRecord(item)
+  );
 }
 
 export async function translateMissingLanguages(
   questions: QuestionRecord[]
 ): Promise<QuestionRecord[]> {
-  const response = await fetch('/api/gemini/translate-missing', {
-    method: 'POST',
-    headers: buildGeminiHeaders(),
-    body: JSON.stringify({ questions }),
-  });
+  const personalKey = getPersonalGeminiApiKey();
+  let translations: Record<string, unknown>[] = [];
 
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new GeminiApiError(
-      payload.error || `Auto-translation failed (${response.status}).`,
-      response.status,
-      payload.code
-    );
+  if (personalKey) {
+    translations = await translateMissingLanguagesDirect(personalKey, questions);
+  } else {
+    let response: Response;
+    try {
+      response = await fetch('/api/gemini/translate-missing', {
+        method: 'POST',
+        headers: buildGeminiHeaders(),
+        body: JSON.stringify({ questions }),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new GeminiApiError(
+        `Network error reaching /api/gemini/translate-missing: ${msg}`,
+        0,
+        'NETWORK_ERROR'
+      );
+    }
+
+    const payload = await parseBackendGeminiResponse(response, 'auto-translation');
+    translations = Array.isArray(payload.translations)
+      ? (payload.translations as Record<string, unknown>[])
+      : [];
   }
-
-  const translations: Record<string, unknown>[] = Array.isArray(payload.translations)
-    ? payload.translations
-    : [];
 
   const translationMap = new Map<number, Record<string, unknown>>();
   for (const t of translations) {
@@ -412,21 +582,28 @@ export async function translateMissingLanguages(
 export async function generateAiChartMarkup(
   params: GenerateChartParams
 ): Promise<GenerateChartResult> {
-  const response = await fetch('/api/gemini/generate-chart', {
-    method: 'POST',
-    headers: buildGeminiHeaders(),
-    body: JSON.stringify(params),
-  });
+  const personalKey = getPersonalGeminiApiKey();
+  if (personalKey) {
+    return generateAiChartMarkupDirect(personalKey, params);
+  }
 
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
+  let response: Response;
+  try {
+    response = await fetch('/api/gemini/generate-chart', {
+      method: 'POST',
+      headers: buildGeminiHeaders(),
+      body: JSON.stringify(params),
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
     throw new GeminiApiError(
-      payload.error || `AI chart generation failed (${response.status}).`,
-      response.status,
-      payload.code
+      `Network error reaching /api/gemini/generate-chart: ${msg}`,
+      0,
+      'NETWORK_ERROR'
     );
   }
 
+  const payload = await parseBackendGeminiResponse(response, 'AI chart generation');
   return {
     markup: String(payload.markup ?? ''),
     chartType: String(payload.chartType ?? 'Chart'),
@@ -455,7 +632,9 @@ export async function pushQuestionsToSheet(
     (typeof data.error === 'string' && data.error.trim().length > 0)
   ) {
     throw new Error(
-      String(data.error || data.message || 'Google Sheet rejected the question upload.')
+      String(
+        data.error || data.message || 'Google Sheet rejected the question upload.'
+      )
     );
   }
 
@@ -481,25 +660,13 @@ export async function fetchQuestionBundleByIdFromSheet(
   scriptUrl: string,
   questionId: string
 ): Promise<QuestionBundleResult> {
-  const response = await fetch('/api/sheets/proxy', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      scriptUrl,
-      method: 'GET',
-      queryParams: {
-        action: 'getById',
-        id: questionId.trim(),
-      },
-    }),
+  const raw = await getFromAppsScript(scriptUrl, {
+    action: 'getById',
+    id: questionId.trim(),
   });
 
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(payload.error || `Failed to query Google Sheet (${response.status}).`);
-  }
-
-  const data = payload.data as Record<string, unknown> | null;
+  const data =
+    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
   if (!data) return { question: null, children: [], parent: null };
 
   const candidate =
@@ -512,7 +679,9 @@ export async function fetchQuestionBundleByIdFromSheet(
 
   const rawChildren = Array.isArray(data.children) ? data.children : [];
   const children = rawChildren
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .filter((item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === 'object')
+    )
     .map((item) => normalizeQuestionRecord(item))
     .filter((q) => Boolean(q.question_id));
 
@@ -537,24 +706,10 @@ export async function fetchQuestionByIdFromSheet(
 export async function fetchAllQuestionsFromSheet(
   scriptUrl: string
 ): Promise<QuestionRecord[]> {
-  const response = await fetch('/api/sheets/proxy', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      scriptUrl,
-      method: 'GET',
-      queryParams: {
-        action: 'listAll',
-      },
-    }),
-  });
+  const data = (await getFromAppsScript(scriptUrl, {
+    action: 'listAll',
+  })) as Record<string, unknown> | unknown[];
 
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(payload.error || `Failed to sync from Google Sheet (${response.status}).`);
-  }
-
-  const data = payload.data as Record<string, unknown> | unknown[];
   const list = Array.isArray(data)
     ? data
     : Array.isArray((data as Record<string, unknown>)?.questions)
@@ -564,7 +719,9 @@ export async function fetchAllQuestionsFromSheet(
         : [];
 
   return list
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .filter((item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === 'object')
+    )
     .map((item) => normalizeQuestionRecord(item))
     .filter((q) => Boolean(q.question_id));
 }
@@ -572,24 +729,14 @@ export async function fetchAllQuestionsFromSheet(
 export async function testSheetsConnection(
   scriptUrl: string
 ): Promise<{ connected: boolean; message: string; rowCount?: number }> {
-  const response = await fetch('/api/sheets/proxy', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      scriptUrl,
-      method: 'GET',
-      queryParams: {
-        action: 'ping',
-      },
-    }),
+  const raw = await getFromAppsScript(scriptUrl, {
+    action: 'ping',
   });
 
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(payload.error || `Connection test failed (${response.status}).`);
-  }
-
-  const data = payload.data as Record<string, unknown> | undefined;
+  const data =
+    raw && typeof raw === 'object'
+      ? (raw as Record<string, unknown>)
+      : undefined;
   const inferredCount =
     typeof data?.totalRows === 'number'
       ? data.totalRows

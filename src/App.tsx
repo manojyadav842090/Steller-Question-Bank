@@ -231,9 +231,7 @@ export default function App() {
   // Check server health once on mount to detect whether a server fallback key exists
   useEffect(() => {
     void fetchServerHealth().then((info) => {
-      if (info.ok) {
-        setHasServerFallbackKey(info.hasServerFallbackKey);
-      }
+      setHasServerFallbackKey(Boolean(info.ok && info.hasServerFallbackKey));
     });
   }, []);
 

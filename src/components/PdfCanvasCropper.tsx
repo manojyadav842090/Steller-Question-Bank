@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   CheckCircle2,
   ChevronLeft,
@@ -18,8 +17,9 @@ import {
   MAX_BASE64_CHARS,
   cropCanvasToSheetBase64,
 } from '../utils/visualHelpers';
+import { configurePdfWorker } from '../utils/pdfWorker';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+configurePdfWorker(false);
 
 export type CropTargetField = 'image_url' | 'solution';
 
@@ -109,7 +109,7 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
     }
   }, [activeCropTargetIndex]);
 
-  // Load PDF document via pdfjs-dist whenever pdfFile changes
+  // Load PDF document via pdfjs-dist whenever pdfFile changes (with automatic CDN worker fallback)
   useEffect(() => {
     let cancelled = false;
     let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
@@ -120,14 +120,51 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
     setLastCrop(null);
     setCurrentPage(1);
 
+    const openWithBytes = async (
+      bytes: Uint8Array,
+      useCdnFallback: boolean
+    ): Promise<pdfjsLib.PDFDocumentProxy> => {
+      configurePdfWorker(useCdnFallback);
+      const task = pdfjsLib.getDocument({ data: bytes.slice() });
+      loadingTask = task;
+      return task.promise;
+    };
+
     const load = async () => {
       try {
         const arrayBuffer = await pdfFile.arrayBuffer();
         if (cancelled) return;
-        loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
-        const doc = await loadingTask.promise;
+        const pdfBytes = new Uint8Array(arrayBuffer);
+
+        let doc: pdfjsLib.PDFDocumentProxy;
+        try {
+          doc = await openWithBytes(pdfBytes, false);
+        } catch (primaryErr: unknown) {
+          if (cancelled) return;
+          if (loadingTask) {
+            void loadingTask.destroy();
+            loadingTask = null;
+          }
+          // Retry once with version-matched unpkg CDN worker if bundled worker path failed in production
+          try {
+            doc = await openWithBytes(pdfBytes, true);
+          } catch (fallbackErr: unknown) {
+            const primaryMsg =
+              primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+            const fallbackMsg =
+              fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+            throw new Error(
+              fallbackMsg && fallbackMsg !== primaryMsg
+                ? `PDF worker/load error: ${fallbackMsg} (bundled worker error: ${primaryMsg})`
+                : `PDF worker/load error: ${primaryMsg}`
+            );
+          }
+        }
+
         if (cancelled) {
-          void loadingTask.destroy();
+          if (loadingTask) {
+            void loadingTask.destroy();
+          }
           return;
         }
         setPdfDoc(doc);
@@ -135,11 +172,12 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
         setCurrentPage(1);
       } catch (err: unknown) {
         if (!cancelled) {
-          setRenderError(
+          const exactMsg =
             err instanceof Error
               ? err.message
-              : 'Could not render this PDF onto the interactive canvas.'
-          );
+              : `PDF worker/load error: ${String(err)}`;
+          setRenderError(exactMsg);
+          onNotify('error', exactMsg);
         }
       } finally {
         if (!cancelled) {
@@ -148,7 +186,7 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
       }
     };
 
-    load();
+    void load();
 
     return () => {
       cancelled = true;
@@ -156,7 +194,7 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
         void loadingTask.destroy();
       }
     };
-  }, [pdfFile]);
+  }, [pdfFile, onNotify]);
 
   // Render active page onto the HTML5 <canvas> at crisp resolution
   useEffect(() => {

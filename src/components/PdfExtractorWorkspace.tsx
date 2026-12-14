@@ -405,15 +405,19 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
     }
 
     setPdfFile(file);
+    setPdfBase64('');
 
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
+      if (typeof reader.result === 'string' && reader.result.trim()) {
         setPdfBase64(reader.result);
+      } else {
+        onNotify('error', 'FileReader returned empty data for the selected PDF.');
       }
     };
     reader.onerror = () => {
-      onNotify('error', 'Could not read the selected PDF file.');
+      const errDetail = reader.error?.message || 'Unknown file read error';
+      onNotify('error', `Could not read PDF file: ${errDetail}`);
     };
     reader.readAsDataURL(file);
   };
@@ -431,22 +435,25 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
   };
 
   const handleAiError = (err: unknown, fallback: string) => {
+    const exactMessage =
+      err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : fallback;
+
     if (err instanceof GeminiApiError) {
       if (err.status === 429 || err.code === 'QUOTA_EXCEEDED') {
-        onNotify(
-          'error',
-          'Gemini API Quota Exceeded (429). Please check or switch your Gemini API key in Settings.'
-        );
+        onNotify('error', exactMessage);
         onPromptApiKey({
           kind: 'quota',
-          message: err.message,
+          message: exactMessage,
         });
         return;
       }
       if (err.code === 'API_KEY_REQUIRED') {
+        onNotify('error', exactMessage);
         onPromptApiKey({
           kind: 'missing',
-          message: err.message,
+          message: exactMessage,
         });
         return;
       }
@@ -455,23 +462,27 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
         err.status === 403 ||
         err.code === 'INVALID_API_KEY'
       ) {
-        onNotify(
-          'error',
-          'Invalid or Unauthorized Gemini API Key (401/403). Please check or switch your key in Settings.'
-        );
+        onNotify('error', exactMessage);
         onPromptApiKey({
           kind: 'invalid',
-          message: err.message,
+          message: exactMessage,
         });
         return;
       }
     }
-    onNotify('error', err instanceof Error ? err.message : fallback);
+    onNotify('error', exactMessage);
   };
 
   const handleExtractPdf = async () => {
-    if (!pdfFile || !pdfBase64) {
+    if (!pdfFile) {
       onNotify('error', 'Upload a PDF file on the left panel first.');
+      return;
+    }
+    if (!pdfBase64) {
+      onNotify(
+        'error',
+        'PDF file is still being read into memory. Wait a second and click Auto-Break PDF again.'
+      );
       return;
     }
     if (!ensureAiKeyReady()) return;
@@ -612,9 +623,13 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
                 'Step 3 Hindi translation paused due to API key limit.'
               );
             } else {
+              const exactTranslateMsg =
+                translateErr instanceof Error && translateErr.message.trim()
+                  ? translateErr.message.trim()
+                  : 'Unknown translation error';
               onNotify(
-                'info',
-                'Step 3 Hindi auto-translation partially skipped — you can retry via Auto-Translate Missing Language.'
+                'error',
+                `Step 3 Hindi translation skipped: ${exactTranslateMsg}`
               );
             }
             break;
@@ -685,7 +700,10 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
     } catch (err: unknown) {
       window.clearInterval(progressTimer);
       setPipelineState(INITIAL_PDF_PIPELINE_STATE);
-      handleAiError(err, 'Extraction failed.');
+      handleAiError(
+        err,
+        err instanceof Error ? err.message : String(err || 'Unknown PDF extraction error')
+      );
     } finally {
       window.clearInterval(progressTimer);
       setIsExtracting(false);

@@ -229,8 +229,8 @@ function parseGeminiError(
       status: status === 403 ? 403 : 401,
       code: 'INVALID_API_KEY',
       message: usingPersonalKey
-        ? 'Your personal Gemini API key appears invalid or unauthorized (401/403). Please check or replace your key in Settings.'
-        : 'Gemini API key authentication failed (401/403). Add your personal Gemini API key in Settings to continue.',
+        ? `Personal Gemini API key rejected (${status}): ${message}`
+        : `Gemini API key authentication failed (${status}): ${message}`,
       retryable: false,
     };
   }
@@ -246,8 +246,8 @@ function parseGeminiError(
       status: 429,
       code: 'QUOTA_EXCEEDED',
       message: usingPersonalKey
-        ? 'Gemini API quota exceeded (429) for your personal key. Please wait a minute or switch to another Gemini API key in Settings.'
-        : 'Shared Gemini API quota exceeded (429). Add your own free personal Gemini API key in Settings to continue immediately.',
+        ? `Gemini API quota exceeded (429): ${message}`
+        : `Shared Gemini API quota exceeded (429): ${message}. Add your personal Gemini API key in Settings to continue immediately.`,
       retryable: true,
     };
   }
@@ -333,15 +333,32 @@ async function generateContentWithRetry(
 }
 
 function safeParseJsonResponse<T>(rawText: string, errorHint: string): T {
-  const cleaned = rawText
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
+  let cleaned = (rawText || '').replace(/^\uFEFF/, '').trim();
+  const fencedMatch = cleaned.match(/```(?:json|JSON)?\s*([\s\S]*?)\s*```/);
+  if (fencedMatch && fencedMatch[1]) {
+    cleaned = fencedMatch[1].trim();
+  } else {
+    cleaned = cleaned
+      .replace(/^```(?:json|JSON)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+  }
+
   try {
     return JSON.parse(cleaned) as T;
-  } catch {
-    throw new Error(errorHint);
+  } catch (firstErr: unknown) {
+    const firstObj = cleaned.indexOf('{');
+    const lastObj = cleaned.lastIndexOf('}');
+    if (firstObj !== -1 && lastObj > firstObj) {
+      try {
+        return JSON.parse(cleaned.slice(firstObj, lastObj + 1)) as T;
+      } catch {
+        // Fall through to report exact JSON parse error
+      }
+    }
+    const detail =
+      firstErr instanceof Error ? firstErr.message : String(firstErr);
+    throw new Error(`${errorHint} (JSON parse error: ${detail})`);
   }
 }
 
