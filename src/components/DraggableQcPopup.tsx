@@ -6,7 +6,10 @@ import {
   ChevronDown,
   ChevronUp,
   GripHorizontal,
+  Loader2,
   RotateCcw,
+  Sparkles,
+  Wrench,
   X,
 } from 'lucide-react';
 import { StellarLogo } from './StellarBrand';
@@ -25,6 +28,10 @@ interface DraggableQcPopupProps {
   issues: QcIssuePoint[];
   dismissedIds: string[];
   totalQuestionsAudited: number;
+  fixingQuestionIndex: number | null;
+  isFixingAll: boolean;
+  onFixPoint: (point: QcIssuePoint) => void;
+  onFixAll: (visibleIssues: QcIssuePoint[]) => void;
   onDismissPoint: (issueId: string) => void;
   onRestoreDismissed: () => void;
   onJumpToQuestion: (questionIndex: number) => void;
@@ -36,6 +43,10 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
   issues,
   dismissedIds,
   totalQuestionsAudited,
+  fixingQuestionIndex,
+  isFixingAll,
+  onFixPoint,
+  onFixAll,
   onDismissPoint,
   onRestoreDismissed,
   onJumpToQuestion,
@@ -44,8 +55,8 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
   const [position, setPosition] = useState<{ x: number; y: number }>(() => {
     if (typeof window !== 'undefined') {
       return {
-        x: Math.max(16, window.innerWidth - 430),
-        y: Math.max(84, window.innerHeight - 500),
+        x: Math.max(16, window.innerWidth - 450),
+        y: Math.max(84, window.innerHeight - 520),
       };
     }
     return { x: 24, y: 96 };
@@ -60,11 +71,20 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
   useEffect(() => {
     const handleResize = () => {
       setPosition((prev) => {
-        const width = popupRef.current?.offsetWidth ?? 400;
+        const width = popupRef.current?.offsetWidth ?? 430;
         const height = popupRef.current?.offsetHeight ?? 260;
         return {
-          x: Math.max(8, Math.min(prev.x, window.innerWidth - Math.min(width, window.innerWidth - 16) - 8)),
-          y: Math.max(68, Math.min(prev.y, window.innerHeight - Math.min(height, 140) - 8)),
+          x: Math.max(
+            8,
+            Math.min(
+              prev.x,
+              window.innerWidth - Math.min(width, window.innerWidth - 16) - 8
+            )
+          ),
+          y: Math.max(
+            68,
+            Math.min(prev.y, window.innerHeight - Math.min(height, 140) - 8)
+          ),
         };
       });
     };
@@ -77,10 +97,14 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
   const dismissedSet = new Set(dismissedIds);
   const visibleIssues = issues.filter((item) => !dismissedSet.has(item.id));
   const errorCount = visibleIssues.filter((i) => i.severity === 'error').length;
-  const warningCount = visibleIssues.filter((i) => i.severity === 'warning').length;
+  const warningCount = visibleIssues.filter(
+    (i) => i.severity === 'warning'
+  ).length;
+  const uniqueFlaggedIdCount = new Set(
+    visibleIssues.map((i) => i.questionIndex)
+  ).size;
 
   const handleDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
-    // Ignore clicks on header buttons
     if ((e.target as HTMLElement).closest('button')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     setIsDragging(true);
@@ -92,11 +116,17 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
 
   const handleDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDragging) return;
-    const width = popupRef.current?.offsetWidth ?? 400;
+    const width = popupRef.current?.offsetWidth ?? 430;
     const maxX = Math.max(8, window.innerWidth - width - 8);
     const maxY = Math.max(68, window.innerHeight - 72);
-    const nextX = Math.max(8, Math.min(maxX, e.clientX - dragOffsetRef.current.dx));
-    const nextY = Math.max(68, Math.min(maxY, e.clientY - dragOffsetRef.current.dy));
+    const nextX = Math.max(
+      8,
+      Math.min(maxX, e.clientX - dragOffsetRef.current.dx)
+    );
+    const nextY = Math.max(
+      68,
+      Math.min(maxY, e.clientY - dragOffsetRef.current.dy)
+    );
     setPosition({ x: nextX, y: nextY });
   };
 
@@ -110,6 +140,8 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
     }
   };
 
+  const anyBusy = isFixingAll || fixingQuestionIndex !== null;
+
   return (
     <div
       ref={popupRef}
@@ -119,7 +151,7 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
       }}
       role="dialog"
       aria-label="Quality Control Audit Popup"
-      className="no-print fixed z-40 w-[min(410px,calc(100vw-24px))] bg-white dark:bg-[#181b21] border border-stone-300/90 dark:border-[#323946] rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+      className="no-print fixed z-40 w-[min(440px,calc(100vw-24px))] bg-white dark:bg-[#181b21] border border-stone-300/90 dark:border-[#323946] rounded-2xl shadow-2xl overflow-hidden flex flex-col"
     >
       {/* Draggable Header Bar */}
       <div
@@ -144,7 +176,7 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
               Stellar QC Audit Report
             </h3>
             <p className="text-[10px] text-white/75 truncate">
-              Drag header to move · Cross off reviewed points
+              Drag to move · Click Fix on any ID to auto-repair
             </p>
           </div>
         </div>
@@ -179,7 +211,7 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
       {/* Body */}
       {!isMinimized && (
         <>
-          {/* Summary Bar */}
+          {/* Summary Bar + Fix All */}
           <div className="px-4 py-2 bg-[#faf9f6] dark:bg-[#13161b] border-b border-stone-200/80 dark:border-[#242932] flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-2.5 tabular-nums">
               <span className="text-stone-600 dark:text-zinc-400">
@@ -197,20 +229,44 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
               )}
             </div>
 
-            {dismissedIds.length > 0 && (
-              <button
-                type="button"
-                onClick={onRestoreDismissed}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1e3a5f] dark:text-[#7da5f2] hover:underline"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Restore ({dismissedIds.length})
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {visibleIssues.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onFixAll(visibleIssues)}
+                  disabled={anyBusy}
+                  title={`Auto-fix all ${uniqueFlaggedIdCount} flagged question ID(s)`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold text-white bg-[#1e3a5f] dark:bg-[#3b6fd4] hover:bg-[#162c49] dark:hover:bg-[#315eb8] disabled:opacity-50 transition-colors"
+                >
+                  {isFixingAll ? (
+                    <>
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Fixing All...
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-3 h-3" />
+                      Fix All ({uniqueFlaggedIdCount})
+                    </>
+                  )}
+                </button>
+              )}
+
+              {dismissedIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onRestoreDismissed}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1e3a5f] dark:text-[#7da5f2] hover:underline"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Restore ({dismissedIds.length})
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Points List */}
-          <div className="max-h-[360px] overflow-y-auto divide-y divide-stone-100 dark:divide-[#242932]">
+          <div className="max-h-[380px] overflow-y-auto divide-y divide-stone-100 dark:divide-[#242932]">
             {visibleIssues.length === 0 ? (
               <div className="p-6 text-center space-y-2">
                 <CheckCircle2 className="w-8 h-8 text-emerald-600 dark:text-emerald-400 mx-auto" />
@@ -226,55 +282,82 @@ export const DraggableQcPopup: React.FC<DraggableQcPopupProps> = ({
                 </p>
               </div>
             ) : (
-              visibleIssues.map((point) => (
-                <div
-                  key={point.id}
-                  className="px-4 py-3 flex items-start gap-2.5 hover:bg-[#faf9f6] dark:hover:bg-[#1d212a] transition-colors"
-                >
-                  {point.severity === 'error' ? (
-                    <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                  ) : (
-                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                  )}
+              visibleIssues.map((point) => {
+                const isThisFixing = fixingQuestionIndex === point.questionIndex;
+                return (
+                  <div
+                    key={point.id}
+                    className="px-4 py-3 flex items-start gap-2.5 hover:bg-[#faf9f6] dark:hover:bg-[#1d212a] transition-colors"
+                  >
+                    {point.severity === 'error' ? (
+                      <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    )}
 
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onJumpToQuestion(point.questionIndex)}
+                          title="Jump to this question card"
+                          className="font-mono text-[11px] font-bold text-[#1e3a5f] dark:text-[#7da5f2] hover:underline"
+                        >
+                          {point.questionId || `Q#${point.questionIndex + 1}`}
+                        </button>
+                        <span className="text-stone-300 dark:text-zinc-700">·</span>
+                        <span
+                          className={`text-[10px] font-semibold uppercase tracking-wide ${
+                            point.severity === 'error'
+                              ? 'text-rose-700 dark:text-rose-400'
+                              : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          {point.category}
+                        </span>
+                      </div>
+                      <p className="text-xs text-stone-700 dark:text-zinc-300 mt-0.5 leading-snug">
+                        {point.message}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0 mt-0.5">
+                      {/* One-click Fix button for this Question ID */}
                       <button
                         type="button"
-                        onClick={() => onJumpToQuestion(point.questionIndex)}
-                        title="Jump to this question card"
-                        className="font-mono text-[11px] font-bold text-[#1e3a5f] dark:text-[#7da5f2] hover:underline"
+                        onClick={() => onFixPoint(point)}
+                        disabled={anyBusy}
+                        title={`Auto-fix ${point.category} for ${point.questionId}`}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-[#1e3a5f] dark:text-[#93b7fa] bg-[#eef3f9] dark:bg-[#222c3c] border border-[#1e3a5f]/20 dark:border-[#3b6fd4]/40 hover:bg-[#1e3a5f] hover:text-white dark:hover:bg-[#3b6fd4] dark:hover:text-white disabled:opacity-45 transition-colors whitespace-nowrap"
                       >
-                        {point.questionId || `Q#${point.questionIndex + 1}`}
+                        {isThisFixing ? (
+                          <>
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>Fixing</span>
+                          </>
+                        ) : (
+                          <>
+                            <Wrench className="w-3 h-3" />
+                            <span>Fix</span>
+                          </>
+                        )}
                       </button>
-                      <span className="text-stone-300 dark:text-zinc-700">·</span>
-                      <span
-                        className={`text-[10px] font-semibold uppercase tracking-wide ${
-                          point.severity === 'error'
-                            ? 'text-rose-700 dark:text-rose-400'
-                            : 'text-amber-700 dark:text-amber-400'
-                        }`}
-                      >
-                        {point.category}
-                      </span>
-                    </div>
-                    <p className="text-xs text-stone-700 dark:text-zinc-300 mt-0.5 leading-snug">
-                      {point.message}
-                    </p>
-                  </div>
 
-                  {/* Individual Cross Button to dismiss reviewed/acceptable point */}
-                  <button
-                    type="button"
-                    onClick={() => onDismissPoint(point.id)}
-                    title="Dismiss / mark this QC point as OK"
-                    aria-label={`Dismiss QC point for ${point.questionId}`}
-                    className="p-1 rounded-md text-stone-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 shrink-0 transition-colors"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))
+                      {/* Individual Cross Button to dismiss reviewed/acceptable point */}
+                      <button
+                        type="button"
+                        onClick={() => onDismissPoint(point.id)}
+                        disabled={isThisFixing}
+                        title="Dismiss / mark this QC point as OK"
+                        aria-label={`Dismiss QC point for ${point.questionId}`}
+                        className="p-1 rounded-md text-stone-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-40 transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
             )}
           </div>
         </>

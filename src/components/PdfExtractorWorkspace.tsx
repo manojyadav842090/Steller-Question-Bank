@@ -33,14 +33,23 @@ import { TeamUser, isAdminUser } from '../types/auth';
 import {
   GeminiApiError,
   extractQuestionsFromPdf,
+  fixQuestionWithAi,
   generateAiChartMarkup,
   pushQuestionsToSheet,
   translateMissingLanguages,
 } from '../services/api';
+import {
+  autoCropVisualsFromPdf,
+  locateQuestionOrSolutionInPdf,
+} from '../utils/pdfPageHelper';
 import { QuestionEditorCard } from './QuestionEditorCard';
 import { BulkMetadataPatch, BulkMetadataUpdater } from './BulkMetadataUpdater';
 import { BankUploadModal, BankUploadState } from './BankUploadModal';
-import { CropTargetField, PdfCanvasCropper } from './PdfCanvasCropper';
+import {
+  CropTargetField,
+  PdfCanvasCropper,
+  PdfFocusTarget,
+} from './PdfCanvasCropper';
 import { ApiKeyAlertReason } from './ApiKeyModal';
 import {
   INITIAL_PDF_PIPELINE_STATE,
@@ -230,7 +239,7 @@ function runQcAudit(items: QuestionRecord[]): QcIssuePoint[] {
         questionId: qId,
         severity: 'warning',
         category: 'Chart / Diagram',
-        message: `Visual detected (${q.visual_hint || 'chart/diagram'}) — crop from PDF or click Generate AI SVG.`,
+        message: `Visual detected (${q.visual_hint || 'chart/diagram'}) — upload/crop image, generate AI SVG, or click "Not Needed" if text-only.`,
       });
     }
 
@@ -302,6 +311,9 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
   const [translatingIndex, setTranslatingIndex] = useState<number | null>(null);
   const [activeCropTargetIndex, setActiveCropTargetIndex] = useState<number | null>(null);
   const [activeCropField, setActiveCropField] = useState<CropTargetField>('image_url');
+  const [pdfFocusTarget, setPdfFocusTarget] = useState<PdfFocusTarget | null>(null);
+  const focusRequestIdRef = useRef<number>(0);
+  const pdfPanelRef = useRef<HTMLElement | null>(null);
   const [generatingChartIndex, setGeneratingChartIndex] = useState<number | null>(null);
   const [uploadState, setUploadState] = useState<BankUploadState>(
     INITIAL_UPLOAD_STATE
@@ -315,6 +327,8 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
   );
   const [dismissedQcIds, setDismissedQcIds] = useState<string[]>([]);
   const [isQcPopupOpen, setIsQcPopupOpen] = useState(false);
+  const [fixingQcIndex, setFixingQcIndex] = useState<number | null>(null);
+  const [isFixingAllQc, setIsFixingAllQc] = useState(false);
   const [highlightedCardIndex, setHighlightedCardIndex] = useState<number | null>(
     null
   );
@@ -341,6 +355,58 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
     window.setTimeout(() => {
       setHighlightedCardIndex((curr) => (curr === questionIndex ? null : curr));
     }, 2400);
+  };
+
+  const focusPdfOnQuestion = async (
+    targetIndex: number,
+    field: CropTargetField,
+    announceToast = true
+  ) => {
+    setActiveCropField(field);
+    setActiveCropTargetIndex(targetIndex);
+
+    const targetQ = draftQuestions[targetIndex];
+    if (!pdfFile || !targetQ) return;
+
+    // On narrower screens where PDF sits above the cards, bring PDF preview gently into view
+    if (window.innerWidth < 1280) {
+      pdfPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    const qLabel = targetQ.question_id || `#${targetIndex + 1}`;
+    const located = await locateQuestionOrSolutionInPdf(
+      pdfFile,
+      targetQ,
+      field,
+      targetIndex
+    );
+
+    if (located) {
+      focusRequestIdRef.current += 1;
+      setPdfFocusTarget({
+        page: located.page,
+        scrollRatioY: located.scrollRatioY,
+        highlightBox: located.highlightBox,
+        label: `${qLabel} · ${field === 'solution' ? 'Solution' : 'Question'}`,
+        requestId: focusRequestIdRef.current,
+      });
+
+      if (announceToast) {
+        onNotify(
+          'info',
+          `Opened Page ${located.page} directly at ${qLabel}'s ${
+            field === 'solution' ? 'solution' : 'question'
+          }. Drag a box to crop & auto-insert.`
+        );
+      }
+    } else if (announceToast) {
+      onNotify(
+        'info',
+        `${
+          field === 'solution' ? 'Solution Diagram' : 'Question Chart'
+        } crop mode active for ${qLabel}. Drag a box on the left PDF canvas.`
+      );
+    }
   };
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -522,9 +588,10 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
     }, 650);
 
     try {
-      // STEP 1 & STEP 2: Read PDF + Extract Questions & Auto-Tag
+      // STEP 1 & STEP 2: Read PDF + Extract Questions & Auto-Tag (with automatic Vercel page batching for large PDFs)
       const extracted = await extractQuestionsFromPdf({
         pdfBase64,
+        pdfFile,
         fileName: pdfFile.name,
         defaultVertical: activeVertical,
         defaultTargetExam: targetExam,
@@ -536,6 +603,14 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
         startSequence: startSeq,
         instructions: extraInstructions,
         autoGenerateCharts,
+        onBatchProgress: (batchIdx, totalBatches) => {
+          setPipelineState((prev) => ({
+            ...prev,
+            stepIndex: 1,
+            progress: Math.min(52, 16 + Math.round((batchIdx / Math.max(totalBatches, 1)) * 34)),
+            statusText: `Processing large PDF batch ${batchIdx}/${totalBatches} cleanly via server...`,
+          }));
+        },
       });
 
       window.clearInterval(progressTimer);
@@ -554,6 +629,27 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
         author: autoAuthor,
         qa_status: isAdmin ? q.qa_status || 'Draft' : 'Draft',
       }));
+
+      // Automatically crop detected solution diagrams & un-vectorized question figures directly from the PDF
+      setPipelineState({
+        active: true,
+        stepIndex: 1,
+        progress: 54,
+        statusText: 'Auto-extracting solution & question diagrams directly from PDF...',
+        fileName: pdfFile.name,
+      });
+
+      let croppedSolutionCount = 0;
+      let croppedQuestionCount = 0;
+      try {
+        const cropResult = await autoCropVisualsFromPdf(pdfFile, workingQuestions);
+        workingQuestions = cropResult.questions;
+        croppedSolutionCount = cropResult.croppedSolutionCount;
+        croppedQuestionCount = cropResult.croppedQuestionCount;
+      } catch (cropErr) {
+        console.warn('[handleExtractPdf] auto-crop skipped:', cropErr);
+      }
+
       onChangeDrafts(workingQuestions);
 
       setPipelineState({
@@ -562,6 +658,10 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
         progress: 58,
         statusText: `Extracted & tagged ${workingQuestions.length} question${
           workingQuestions.length === 1 ? '' : 's'
+        }${
+          croppedSolutionCount > 0
+            ? ` (+${croppedSolutionCount} solution image${croppedSolutionCount === 1 ? '' : 's'})`
+            : ''
         }. Checking Hindi translations...`,
         fileName: pdfFile.name,
       });
@@ -680,7 +780,16 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
       ).length;
       const extras: string[] = [];
       if (translatedCount > 0) extras.push(`${translatedCount} translated to Hindi`);
-      if (generatedCharts > 0) extras.push(`${generatedCharts} chart(s) ready`);
+      if (croppedSolutionCount > 0) {
+        extras.push(`${croppedSolutionCount} solution image(s) auto-cropped`);
+      }
+      if (generatedCharts > 0) {
+        extras.push(
+          `${generatedCharts} chart(s) ready${
+            croppedQuestionCount > 0 ? ` (${croppedQuestionCount} auto-cropped)` : ''
+          }`
+        );
+      }
       if (flaggedForCrop > 0) extras.push(`${flaggedForCrop} flagged for crop`);
       extras.push(
         auditResults.length === 0
@@ -994,6 +1103,322 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
       handleAiError(err, 'Translation failed.');
     } finally {
       setTranslatingIndex(null);
+    }
+  };
+
+  const repairSingleQuestionFromList = async (
+    workingList: QuestionRecord[],
+    questionIndex: number,
+    targetIssues: QcIssuePoint[]
+  ): Promise<{ updatedList: QuestionRecord[]; summary: string }> => {
+    const current = workingList[questionIndex];
+    if (!current) {
+      return { updatedList: workingList, summary: 'Question not found.' };
+    }
+
+    let nextList = [...workingList];
+    let updatedQ: QuestionRecord = { ...current };
+    const actionsDone: string[] = [];
+
+    const hasDupIdIssue = targetIssues.some((i) => i.category === 'Duplicate ID');
+    const hasInvalidIdChars = targetIssues.some(
+      (i) => i.category === 'Question ID'
+    );
+    const hasCellLimitIssue = targetIssues.some(
+      (i) => i.category === 'Sheet Cell Limit'
+    );
+    const hasVisualMissingIssue = targetIssues.some(
+      (i) => i.category === 'Chart / Diagram'
+    );
+    const hasLangIssue = targetIssues.some(
+      (i) => i.category === 'Hindi Translation'
+    );
+    const nonHandledByShortcuts = targetIssues.filter(
+      (i) =>
+        i.category !== 'Duplicate ID' &&
+        i.category !== 'Question ID' &&
+        i.category !== 'Sheet Cell Limit' &&
+        i.category !== 'Chart / Diagram' &&
+        i.category !== 'Hindi Translation'
+    );
+
+    // 1. Fix Duplicate ID or Invalid ID characters locally & instantly
+    if (hasDupIdIssue || hasInvalidIdChars) {
+      const used = new Set(
+        nextList
+          .filter((_, idx) => idx !== questionIndex)
+          .map((q) => q.question_id.trim().toUpperCase())
+          .filter(Boolean)
+      );
+      const oldId = updatedQ.question_id.trim();
+      let newId = '';
+      if (updatedQ.parent_id.trim()) {
+        const cleanParent = updatedQ.parent_id
+          .replace(/[^A-Za-z0-9]/g, '')
+          .toUpperCase();
+        updatedQ.parent_id = cleanParent;
+        let childNum = 1;
+        while (used.has(`${cleanParent}Q${childNum}`)) {
+          childNum += 1;
+        }
+        newId = `${cleanParent}Q${childNum}`;
+      } else {
+        let seq = Math.max(1, existingCount + nextList.length + 1);
+        while (
+          used.has(
+            generateQuestionId(
+              updatedQ.exam_vertical || activeVertical,
+              updatedQ.subject || subjectHint,
+              seq
+            ).toUpperCase()
+          )
+        ) {
+          seq += 1;
+        }
+        newId = generateQuestionId(
+          updatedQ.exam_vertical || activeVertical,
+          updatedQ.subject || subjectHint,
+          seq
+        );
+      }
+      updatedQ.question_id = newId;
+      // Update any child rows if oldId was a non-duplicate Comp Main that had invalid symbols
+      if (!hasDupIdIssue && oldId && !updatedQ.parent_id) {
+        nextList = nextList.map((row, idx) =>
+          idx !== questionIndex &&
+          row.parent_id.trim().toUpperCase() === oldId.toUpperCase()
+            ? { ...row, parent_id: newId }
+            : row
+        );
+      }
+      actionsDone.push(`ID → ${newId}`);
+    }
+
+    // 2. Fix Google Sheet 45,000-char cell limit locally
+    if (hasCellLimitIssue) {
+      for (const key of ['image_url', 'solution_en', 'solution_hi'] as const) {
+        if ((updatedQ[key] || '').length > MAX_BASE64_CHARS) {
+          const trimmed = updatedQ[key]
+            .replace(/<svg[\s\S]*?<\/svg>/gi, '')
+            .replace(/<img[^>]*>/gi, '')
+            .trim();
+          updatedQ[key] =
+            trimmed.length <= MAX_BASE64_CHARS
+              ? trimmed
+              : trimmed.slice(0, MAX_BASE64_CHARS);
+        }
+      }
+      actionsDone.push('trimmed to <45k chars');
+    }
+
+    // 3. Fix missing Chart / Diagram (auto-crop from PDF first, else AI SVG/Table)
+    if (hasVisualMissingIssue && updatedQ.has_image && !updatedQ.image_url.trim()) {
+      let visualFixed = false;
+      if (pdfFile && updatedQ.question_visual_page && updatedQ.question_visual_box) {
+        const cropRes = await autoCropVisualsFromPdf(pdfFile, [updatedQ]);
+        if (cropRes.questions[0]?.image_url.trim()) {
+          updatedQ = cropRes.questions[0];
+          visualFixed = true;
+          actionsDone.push('auto-cropped diagram');
+        }
+      }
+      if (!visualFixed) {
+        const chartRes = await generateAiChartMarkup({
+          questionId: updatedQ.question_id,
+          questionEn: updatedQ.question_en,
+          questionHi: updatedQ.question_hi,
+          subject: updatedQ.subject,
+          topic: updatedQ.topic,
+          visualHint: updatedQ.visual_hint,
+          preferredType: 'auto',
+          pdfBase64:
+            pdfBase64 && pdfBase64.length < 3_500_000 ? pdfBase64 : undefined,
+        });
+        updatedQ = {
+          ...updatedQ,
+          image_url: chartRes.markup,
+          has_image: true,
+        };
+        actionsDone.push(`generated ${chartRes.chartType}`);
+      }
+    }
+
+    // 4. Fix Answer Key, Metadata Tagging, Options, or Question/Solution via AI QC Fixer
+    if (nonHandledByShortcuts.length > 0) {
+      const parentRow = updatedQ.parent_id.trim()
+        ? nextList.find(
+            (r) =>
+              r.question_id.trim().toUpperCase() ===
+              updatedQ.parent_id.trim().toUpperCase()
+          )
+        : undefined;
+      const parentContext = parentRow
+        ? [parentRow.question_en, parentRow.question_hi]
+            .filter(Boolean)
+            .join('\n')
+        : undefined;
+
+      const fixResult = await fixQuestionWithAi({
+        question: updatedQ,
+        issues: targetIssues.map((i) => `${i.category}: ${i.message}`),
+        parentContext,
+        defaultVertical: activeVertical,
+        defaultStage: examStage,
+      });
+
+      const patch = fixResult.patch || {};
+      const existingEnImg =
+        updatedQ.solution_en.match(/<img\b[^>]*>/gi)?.join('\n') || '';
+      const existingHiImg =
+        updatedQ.solution_hi.match(/<img\b[^>]*>/gi)?.join('\n') || '';
+
+      for (const [k, v] of Object.entries(patch)) {
+        if (typeof v !== 'string' || !v.trim()) continue;
+        const key = k as keyof QuestionRecord;
+        if (key === 'solution_en') {
+          updatedQ.solution_en =
+            existingEnImg && !v.includes('<img')
+              ? `${v}\n${existingEnImg}`
+              : v;
+        } else if (key === 'solution_hi') {
+          updatedQ.solution_hi =
+            existingHiImg && !v.includes('<img')
+              ? `${v}\n${existingHiImg}`
+              : v;
+        } else if (
+          key === 'question_en' ||
+          key === 'question_hi' ||
+          key.startsWith('opt_')
+        ) {
+          if (!String(updatedQ[key] ?? '').trim()) {
+            (updatedQ as Record<string, unknown>)[key] = v;
+          }
+        } else {
+          (updatedQ as Record<string, unknown>)[key] = v;
+        }
+      }
+
+      actionsDone.push(fixResult.summary || 'repaired fields');
+    }
+
+    // 5. Fix any remaining missing Hindi / English translation fields
+    if (hasLangIssue || validateQuestion(updatedQ, nextList).missingLanguage) {
+      const [translated] = await translateMissingLanguages([updatedQ]);
+      if (translated) {
+        updatedQ = translated;
+        actionsDone.push('translated Hindi/English');
+      }
+    }
+
+    nextList[questionIndex] = updatedQ;
+    return {
+      updatedList: nextList,
+      summary:
+        actionsDone.length > 0
+          ? `${updatedQ.question_id}: ${actionsDone.join(', ')}`
+          : `${updatedQ.question_id}: checked`,
+    };
+  };
+
+  const handleFixQcPoint = async (point: QcIssuePoint) => {
+    const idx = point.questionIndex;
+    const target = draftQuestions[idx];
+    if (!target) return;
+
+    const needsAi =
+      point.category !== 'Duplicate ID' &&
+      point.category !== 'Question ID' &&
+      point.category !== 'Sheet Cell Limit';
+    if (needsAi && !ensureAiKeyReady()) return;
+
+    setFixingQcIndex(idx);
+    try {
+      const dismissedSet = new Set(dismissedQcIds);
+      const issuesForThisId = qcIssues.filter(
+        (i) => i.questionIndex === idx && !dismissedSet.has(i.id)
+      );
+      const activeTargetIssues =
+        issuesForThisId.length > 0 ? issuesForThisId : [point];
+
+      const { updatedList, summary } = await repairSingleQuestionFromList(
+        draftQuestions,
+        idx,
+        activeTargetIssues
+      );
+      onChangeDrafts(updatedList);
+      onNotify('success', `Fixed ${summary}`);
+    } catch (err: unknown) {
+      handleAiError(
+        err,
+        `Could not auto-fix ${point.questionId || `Q#${idx + 1}`}.`
+      );
+    } finally {
+      setFixingQcIndex(null);
+    }
+  };
+
+  const handleFixAllQcPoints = async (visibleIssues: QcIssuePoint[]) => {
+    if (visibleIssues.length === 0) return;
+    if (!ensureAiKeyReady()) return;
+
+    // Group issues by questionIndex so each flagged Question ID is repaired cleanly in one pass
+    const issuesByIndex = new Map<number, QcIssuePoint[]>();
+    for (const issue of visibleIssues) {
+      const list = issuesByIndex.get(issue.questionIndex) ?? [];
+      list.push(issue);
+      issuesByIndex.set(issue.questionIndex, list);
+    }
+
+    setIsFixingAllQc(true);
+    let workingList = [...draftQuestions];
+    let fixedIds = 0;
+    let failedIds = 0;
+
+    try {
+      for (const [qIdx, idIssues] of issuesByIndex.entries()) {
+        setFixingQcIndex(qIdx);
+        try {
+          const { updatedList } = await repairSingleQuestionFromList(
+            workingList,
+            qIdx,
+            idIssues
+          );
+          workingList = updatedList;
+          onChangeDrafts(workingList);
+          fixedIds += 1;
+        } catch (err: unknown) {
+          failedIds += 1;
+          if (
+            err instanceof GeminiApiError &&
+            (err.status === 401 ||
+              err.status === 403 ||
+              err.status === 429 ||
+              err.code === 'API_KEY_REQUIRED' ||
+              err.code === 'INVALID_API_KEY' ||
+              err.code === 'QUOTA_EXCEEDED')
+          ) {
+            handleAiError(err, 'QC Fix All paused due to API key limit.');
+            break;
+          }
+        }
+      }
+
+      if (fixedIds > 0) {
+        onNotify(
+          'success',
+          `Auto-fixed ${fixedIds} flagged question ID${fixedIds === 1 ? '' : 's'}${
+            failedIds > 0 ? ` (${failedIds} need manual review)` : ''
+          }.`
+        );
+      } else if (failedIds > 0) {
+        onNotify(
+          'error',
+          `Could not auto-fix ${failedIds} question ID(s). Check individual cards for details.`
+        );
+      }
+    } finally {
+      setFixingQcIndex(null);
+      setIsFixingAllQc(false);
     }
   };
 
@@ -1594,7 +2019,10 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
       {/* SPLIT-SCREEN WORKSPACE */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* LEFT PANEL: PDF Document Previewer */}
-        <section className="xl:col-span-5 flex flex-col bg-white dark:bg-[#181b21] border border-stone-200/90 dark:border-[#282d36] rounded-2xl overflow-hidden min-h-[540px] xl:h-[calc(100vh-188px)] xl:sticky xl:top-[92px]">
+        <section
+          ref={pdfPanelRef}
+          className="xl:col-span-5 flex flex-col bg-white dark:bg-[#181b21] border border-stone-200/90 dark:border-[#282d36] rounded-2xl overflow-hidden min-h-[540px] xl:h-[calc(100vh-188px)] xl:sticky xl:top-[92px]"
+        >
           {/* Classic Slate-Navy Previewer Header Bar */}
           <div className="px-4 py-3 bg-[#1e293b] dark:bg-[#13161b] text-white flex items-center justify-between gap-2 shrink-0 border-b border-stone-800/40 dark:border-[#282d36]">
             <div className="flex items-center gap-2 min-w-0">
@@ -1618,8 +2046,21 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
                 draftQuestions={draftQuestions}
                 activeCropTargetIndex={activeCropTargetIndex}
                 activeCropField={activeCropField}
-                onChangeCropTargetIndex={setActiveCropTargetIndex}
-                onChangeCropField={setActiveCropField}
+                focusTarget={pdfFocusTarget}
+                onChangeCropTargetIndex={(nextIdx) => {
+                  if (nextIdx === null) {
+                    setActiveCropTargetIndex(null);
+                    return;
+                  }
+                  void focusPdfOnQuestion(nextIdx, activeCropField, false);
+                }}
+                onChangeCropField={(nextField) => {
+                  if (activeCropTargetIndex !== null) {
+                    void focusPdfOnQuestion(activeCropTargetIndex, nextField, false);
+                  } else {
+                    setActiveCropField(nextField);
+                  }
+                }}
                 onAttachCroppedImage={handleAttachCroppedImage}
                 onAttachSolutionDiagram={handleAttachSolutionDiagram}
                 onApplyToNextFour={(sourceIdx, code) =>
@@ -1943,12 +2384,7 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
                       fileInputRef.current?.click();
                       return;
                     }
-                    setActiveCropField('image_url');
-                    setActiveCropTargetIndex(originalIndex);
-                    onNotify(
-                      'info',
-                      `Question Chart crop mode active for ${q.question_id || `#${originalIndex + 1}`}. Drag a box around the chart on the left PDF canvas.`
-                    );
+                    void focusPdfOnQuestion(originalIndex, 'image_url', true);
                   }}
                   onStartCropSolutionDiagram={() => {
                     if (!pdfFile) {
@@ -1959,12 +2395,7 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
                       fileInputRef.current?.click();
                       return;
                     }
-                    setActiveCropField('solution');
-                    setActiveCropTargetIndex(originalIndex);
-                    onNotify(
-                      'info',
-                      `Solution Diagram crop mode active for ${q.question_id || `#${originalIndex + 1}`} (400px WebP). Drag a box around the solution diagram on the left PDF canvas.`
-                    );
+                    void focusPdfOnQuestion(originalIndex, 'solution', true);
                   }}
                   onGenerateAiSvg={() => handleGenerateAiSvg(originalIndex)}
                   onApplyChartToNextFour={() =>
@@ -1999,11 +2430,13 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
         onConnectSheet={onOpenSettings}
       />
 
-      {/* Branded Live Processing Indicator for Translation / AI SVG Generation */}
+      {/* Branded Live Processing Indicator for Translation / AI SVG / QC Auto-Fix */}
       {!isExtracting &&
         (isBulkTranslating ||
           translatingIndex !== null ||
-          generatingChartIndex !== null) && (
+          generatingChartIndex !== null ||
+          fixingQcIndex !== null ||
+          isFixingAllQc) && (
           <div
             role="status"
             aria-live="polite"
@@ -2012,11 +2445,17 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
             <StellarProcessBadge size="sm" active />
             <div>
               <p className="text-xs font-semibold text-stone-900 dark:text-zinc-100 leading-tight">
-                {generatingChartIndex !== null
-                  ? 'Generating AI SVG / Chart Diagram...'
-                  : isBulkTranslating
-                    ? 'Auto-Translating Missing Hindi / English...'
-                    : 'Translating Question...'}
+                {fixingQcIndex !== null || isFixingAllQc
+                  ? `Auto-Fixing QC Issues${
+                      fixingQcIndex !== null && draftQuestions[fixingQcIndex]?.question_id
+                        ? ` (${draftQuestions[fixingQcIndex].question_id})`
+                        : ''
+                    }...`
+                  : generatingChartIndex !== null
+                    ? 'Generating AI SVG / Chart Diagram...'
+                    : isBulkTranslating
+                      ? 'Auto-Translating Missing Hindi / English...'
+                      : 'Translating Question...'}
               </p>
               <p className="text-[10px] text-stone-500 dark:text-zinc-400 leading-tight mt-0.5">
                 Stellar Exam Prep · AI Studio
@@ -2025,12 +2464,16 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
           </div>
         )}
 
-      {/* Draggable Floating QC Audit Popup (Move anywhere & cross off points individually) */}
+      {/* Draggable Floating QC Audit Popup (Move anywhere, Fix per ID / Fix All, or cross off points) */}
       <DraggableQcPopup
         isOpen={isQcPopupOpen && draftQuestions.length > 0}
         issues={qcIssues}
         dismissedIds={dismissedQcIds}
         totalQuestionsAudited={draftQuestions.length}
+        fixingQuestionIndex={fixingQcIndex}
+        isFixingAll={isFixingAllQc}
+        onFixPoint={handleFixQcPoint}
+        onFixAll={handleFixAllQcPoints}
         onDismissPoint={(issueId) =>
           setDismissedQcIds((prev) =>
             prev.includes(issueId) ? prev : [...prev, issueId]

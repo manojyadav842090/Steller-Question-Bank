@@ -1,16 +1,11 @@
 import {
   extractPersonalKeyFromHeaders,
-  handleExtractPdf,
+  handleGenerateChart,
   readNodeJsonBody,
   sendNodeJson,
-  type ServerlessRequest,
-  type ServerlessResponse,
-} from '../../server/apiHandlers.js';
+} from '../_lib/apiHandlers.js';
 
-export default async function handler(
-  req: ServerlessRequest,
-  res: ServerlessResponse
-) {
+export default async function handler(req, res) {
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
     res.end();
@@ -24,9 +19,9 @@ export default async function handler(
   try {
     const body = await readNodeJsonBody(req);
     const personalKey = extractPersonalKeyFromHeaders(req.headers);
-    const result = await handleExtractPdf(body, personalKey);
+    const result = await handleGenerateChart(body, personalKey);
     sendNodeJson(res, result.status, result.body);
-  } catch (err: unknown) {
+  } catch (err) {
     const msg =
       err instanceof Error ? err.message : 'Invalid JSON request payload.';
     sendNodeJson(res, 400, { error: msg });

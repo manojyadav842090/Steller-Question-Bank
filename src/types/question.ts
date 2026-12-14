@@ -38,6 +38,18 @@ export type QuestionRecord = Record<QuestionColumn, string> & {
   has_image?: boolean;
   /** UI-only description of the detected visual (e.g., "Bar graph of monthly sales") */
   visual_hint?: string;
+  /** UI-only 1-indexed PDF page number where this question appears */
+  question_page?: number;
+  /** UI-only 1-indexed PDF page number where this question's solution appears */
+  solution_page?: number;
+  /** UI-only 1-indexed PDF page number for auto-cropping question visual */
+  question_visual_page?: number;
+  /** UI-only [ymin, xmin, ymax, xmax] 0..1000 bounding box for question visual */
+  question_visual_box?: [number, number, number, number];
+  /** UI-only 1-indexed PDF page number for auto-cropping solution diagram/image */
+  solution_visual_page?: number;
+  /** UI-only [ymin, xmin, ymax, xmax] 0..1000 bounding box for solution diagram/image */
+  solution_visual_box?: [number, number, number, number];
 };
 
 /** Returns strictly the Google Sheet columns (excludes UI-only flags like has_image/visual_hint) */
@@ -690,6 +702,43 @@ export function normalizeQuestionRecord(
 
   if (typeof raw.visual_hint === 'string' && raw.visual_hint.trim()) {
     rec.visual_hint = raw.visual_hint.trim();
+  }
+
+  const parseBox = (val: unknown): [number, number, number, number] | undefined => {
+    if (!Array.isArray(val) || val.length !== 4) return undefined;
+    const nums = val.map((n) => Number(n));
+    if (nums.some((n) => !Number.isFinite(n))) return undefined;
+    const [ymin, xmin, ymax, xmax] = nums.map((n) =>
+      Math.max(0, Math.min(1000, Math.round(n)))
+    );
+    if (ymax - ymin < 25 || xmax - xmin < 25) return undefined;
+    return [ymin, xmin, ymax, xmax];
+  };
+
+  const qTextPage = Number(raw.question_page);
+  if (Number.isFinite(qTextPage) && qTextPage > 0) {
+    rec.question_page = Math.floor(qTextPage);
+  }
+
+  const sTextPage = Number(raw.solution_page);
+  if (Number.isFinite(sTextPage) && sTextPage > 0) {
+    rec.solution_page = Math.floor(sTextPage);
+  }
+
+  const qPage = Number(raw.question_visual_page);
+  const qBox = parseBox(raw.question_visual_box);
+  if (Number.isFinite(qPage) && qPage > 0) {
+    rec.question_visual_page = Math.floor(qPage);
+    if (!rec.question_page) rec.question_page = Math.floor(qPage);
+    if (qBox) rec.question_visual_box = qBox;
+  }
+
+  const solPage = Number(raw.solution_visual_page);
+  const solBox = parseBox(raw.solution_visual_box);
+  if (Number.isFinite(solPage) && solPage > 0) {
+    rec.solution_visual_page = Math.floor(solPage);
+    if (!rec.solution_page) rec.solution_page = Math.floor(solPage);
+    if (solBox) rec.solution_visual_box = solBox;
   }
 
   return rec;

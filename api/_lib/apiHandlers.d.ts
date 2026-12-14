@@ -38,6 +38,10 @@ export function handleTranslateMissing(
   body: Record<string, unknown>,
   personalApiKey?: string
 ): Promise<HandlerResult>;
+export function handleFixQuestion(
+  body: Record<string, unknown>,
+  personalApiKey?: string
+): Promise<HandlerResult>;
 export function handleSheetsProxy(
   body: Record<string, unknown>
 ): Promise<HandlerResult>;

@@ -23,11 +23,20 @@ configurePdfWorker(false);
 
 export type CropTargetField = 'image_url' | 'solution';
 
+export interface PdfFocusTarget {
+  page: number;
+  scrollRatioY?: number;
+  highlightBox?: [number, number, number, number];
+  label?: string;
+  requestId: number;
+}
+
 interface PdfCanvasCropperProps {
   pdfFile: File;
   draftQuestions: QuestionRecord[];
   activeCropTargetIndex: number | null;
   activeCropField: CropTargetField;
+  focusTarget?: PdfFocusTarget | null;
   onChangeCropTargetIndex: (index: number | null) => void;
   onChangeCropField: (field: CropTargetField) => void;
   onAttachCroppedImage: (
@@ -70,6 +79,7 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
   draftQuestions,
   activeCropTargetIndex,
   activeCropField,
+  focusTarget = null,
   onChangeCropTargetIndex,
   onChangeCropField,
   onAttachCroppedImage,
@@ -97,10 +107,50 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
     null
   );
   const [lastCrop, setLastCrop] = useState<LastCropInfo | null>(null);
+  const [activeFocusGuide, setActiveFocusGuide] = useState<{
+    page: number;
+    box?: [number, number, number, number];
+    label?: string;
+  } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const scrollStageRef = useRef<HTMLDivElement | null>(null);
   const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
+  const pendingScrollRef = useRef<{
+    page: number;
+    scrollRatioY: number;
+    highlightBox?: [number, number, number, number];
+    label?: string;
+  } | null>(null);
+
+  const applyPendingScrollForPage = useCallback((renderedPage: number) => {
+    const pending = pendingScrollRef.current;
+    if (!pending || pending.page !== renderedPage) return;
+    pendingScrollRef.current = null;
+
+    setActiveFocusGuide({
+      page: renderedPage,
+      box: pending.highlightBox,
+      label: pending.label,
+    });
+
+    window.requestAnimationFrame(() => {
+      const stage = scrollStageRef.current;
+      const overlay = overlayRef.current;
+      if (!stage || !overlay) return;
+      const canvasHeight = overlay.offsetHeight || canvasRef.current?.offsetHeight || 0;
+      if (canvasHeight <= 0) return;
+      const desiredTop = Math.max(
+        0,
+        Math.round(pending.scrollRatioY * canvasHeight) - 28
+      );
+      stage.scrollTo({
+        top: desiredTop,
+        behavior: 'smooth',
+      });
+    });
+  }, []);
 
   // Automatically enter crop mode whenever the user clicks "Crop from PDF" on a question card
   useEffect(() => {
@@ -108,6 +158,33 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
       setCropModeEnabled(true);
     }
   }, [activeCropTargetIndex]);
+
+  // Automatically jump straight to the exact solution/question page & vertical position
+  useEffect(() => {
+    if (!focusTarget || !pdfDoc || numPages <= 0) return;
+    const clampedPage = Math.max(1, Math.min(numPages, Math.floor(focusTarget.page)));
+    const ratioY = Math.max(0, Math.min(0.95, focusTarget.scrollRatioY ?? 0.08));
+
+    pendingScrollRef.current = {
+      page: clampedPage,
+      scrollRatioY: ratioY,
+      highlightBox: focusTarget.highlightBox,
+      label: focusTarget.label,
+    };
+
+    if (currentPage !== clampedPage) {
+      setCurrentPage(clampedPage);
+    } else if (!isRenderingPage) {
+      applyPendingScrollForPage(clampedPage);
+    }
+  }, [
+    focusTarget,
+    pdfDoc,
+    numPages,
+    currentPage,
+    isRenderingPage,
+    applyPendingScrollForPage,
+  ]);
 
   // Load PDF document via pdfjs-dist whenever pdfFile changes (with automatic CDN worker fallback)
   useEffect(() => {
@@ -233,6 +310,9 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
         });
         renderTaskRef.current = renderTask;
         await renderTask.promise;
+        if (!cancelled) {
+          applyPendingScrollForPage(currentPage);
+        }
       } catch (err: unknown) {
         // Ignore expected render cancellation when quickly switching pages/zoom
         const name = err instanceof Error ? err.name : '';
@@ -256,7 +336,7 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
         renderTaskRef.current.cancel();
       }
     };
-  }, [pdfDoc, currentPage, zoom, isLoadingDoc]);
+  }, [pdfDoc, currentPage, zoom, isLoadingDoc, applyPendingScrollForPage]);
 
   const effectiveTargetIndex =
     activeCropTargetIndex !== null &&
@@ -282,6 +362,7 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
     const pt = getRelativePoint(e.clientX, e.clientY);
     if (!pt) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    setActiveFocusGuide(null);
     setIsDragging(true);
     setDragStart({ x: pt.x, y: pt.y });
     setSelectionRect({ x: pt.x, y: pt.y, width: 0, height: 0 });
@@ -548,7 +629,10 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
       )}
 
       {/* Scrollable HTML5 Canvas Stage */}
-      <div className="flex-1 overflow-auto p-3 flex justify-center items-start relative">
+      <div
+        ref={scrollStageRef}
+        className="flex-1 overflow-auto p-3 flex justify-center items-start relative"
+      >
         {isLoadingDoc && (
           <div className="py-16 flex flex-col items-center gap-2 text-slate-500 dark:text-slate-400">
             <Loader2 className="w-6 h-6 animate-spin text-indigo-600 dark:text-indigo-400" />
@@ -586,6 +670,36 @@ export const PdfCanvasCropper: React.FC<PdfCanvasCropperProps> = ({
                 <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
               </div>
             )}
+
+            {/* Auto-Focused Solution / Question Target Guide Box */}
+            {!selectionRect &&
+              activeFocusGuide &&
+              activeFocusGuide.page === currentPage &&
+              activeFocusGuide.box && (
+                <div
+                  style={{
+                    top: `${activeFocusGuide.box[0] / 10}%`,
+                    left: `${activeFocusGuide.box[1] / 10}%`,
+                    height: `${Math.max(4, (activeFocusGuide.box[2] - activeFocusGuide.box[0]) / 10)}%`,
+                    width: `${Math.max(8, (activeFocusGuide.box[3] - activeFocusGuide.box[1]) / 10)}%`,
+                  }}
+                  className={`absolute border-2 border-dashed rounded-md pointer-events-none transition-opacity ${
+                    activeCropField === 'solution'
+                      ? 'border-violet-600 bg-violet-500/10'
+                      : 'border-indigo-600 bg-indigo-500/10'
+                  }`}
+                >
+                  <span
+                    className={`absolute -top-6 left-0 px-2 py-0.5 rounded text-[10px] font-semibold text-white whitespace-nowrap shadow-xs ${
+                      activeCropField === 'solution'
+                        ? 'bg-violet-600'
+                        : 'bg-indigo-600'
+                    }`}
+                  >
+                    {activeFocusGuide.label || 'Located Area'} · Drag to crop
+                  </span>
+                </div>
+              )}
 
             {/* Live Selection Rectangle */}
             {selectionRect && selectionRect.width > 2 && selectionRect.height > 2 && (

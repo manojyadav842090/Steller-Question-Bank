@@ -9,6 +9,10 @@ import {
 } from '../types/question';
 import { TeamUser, UserRole } from '../types/auth';
 import { DEFAULT_MASTER_SHEETS_URL } from '../config/sheets';
+import {
+  RenderedPdfPageImage,
+  renderPdfToUploadBatches,
+} from '../utils/pdfPageHelper';
 
 export type GeminiErrorCode =
   | 'API_KEY_REQUIRED'
@@ -465,6 +469,8 @@ export async function loginTeamMember(
 
 export interface ExtractPdfParams {
   pdfBase64: string;
+  pdfFile?: File;
+  pageImages?: RenderedPdfPageImage[];
   fileName: string;
   defaultVertical: string;
   defaultTargetExam?: string;
@@ -476,6 +482,7 @@ export interface ExtractPdfParams {
   startSequence: number;
   instructions?: string;
   autoGenerateCharts?: boolean;
+  onBatchProgress?: (batchIndex: number, totalBatches: number) => void;
 }
 
 export interface GenerateChartParams {
@@ -497,15 +504,28 @@ export interface GenerateChartResult {
   charCount: number;
 }
 
-export async function extractQuestionsFromPdf(
-  params: ExtractPdfParams
+export interface FixQuestionParams {
+  question: QuestionRecord;
+  issues: string[];
+  parentContext?: string;
+  defaultVertical?: string;
+  defaultStage?: string;
+}
+
+export interface FixQuestionResult {
+  patch: Partial<QuestionRecord>;
+  summary: string;
+}
+
+async function postExtractPdfRequest(
+  payloadBody: Record<string, unknown>
 ): Promise<QuestionRecord[]> {
   let response: Response;
   try {
     response = await fetch('/api/gemini/extract-pdf', {
       method: 'POST',
       headers: buildGeminiHeaders(),
-      body: JSON.stringify(params),
+      body: JSON.stringify(payloadBody),
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -521,6 +541,90 @@ export async function extractQuestionsFromPdf(
   return rawQuestions.map((item: Record<string, unknown>) =>
     normalizeQuestionRecord(item)
   );
+}
+
+// Keep raw JSON request safely below Vercel's 4.5 MB serverless body limit (~3.6 MB base64 ≈ 2.7 MB PDF)
+const VERCEL_SAFE_BASE64_LIMIT = 3_600_000;
+
+export async function extractQuestionsFromPdf(
+  params: ExtractPdfParams
+): Promise<QuestionRecord[]> {
+  const { pdfFile, onBatchProgress, ...serializable } = params;
+
+  const runChunkedPageExtraction = async (): Promise<QuestionRecord[]> => {
+    if (!pdfFile) {
+      throw new GeminiApiError(
+        'PDF is too large for a single request. Please split the PDF into smaller page batches.',
+        413,
+        'PAYLOAD_TOO_LARGE'
+      );
+    }
+    const batches = await renderPdfToUploadBatches(pdfFile);
+    const allExtracted: QuestionRecord[] = [];
+    let runningSeq = Math.max(1, Math.floor(params.startSequence || 1));
+
+    for (let i = 0; i < batches.length; i++) {
+      onBatchProgress?.(i + 1, batches.length);
+      const batchQuestions = await postExtractPdfRequest({
+        ...serializable,
+        pdfBase64: '',
+        pageImages: batches[i],
+        startSequence: runningSeq,
+      });
+      allExtracted.push(...batchQuestions);
+      const mainCount = batchQuestions.filter((q) => !q.parent_id.trim()).length;
+      runningSeq += Math.max(mainCount, 1);
+    }
+
+    return allExtracted;
+  };
+
+  if (pdfFile && params.pdfBase64.length > VERCEL_SAFE_BASE64_LIMIT) {
+    return runChunkedPageExtraction();
+  }
+
+  try {
+    return await postExtractPdfRequest(serializable);
+  } catch (err: unknown) {
+    if (
+      pdfFile &&
+      err instanceof GeminiApiError &&
+      (err.status === 413 || err.code === 'PAYLOAD_TOO_LARGE')
+    ) {
+      return runChunkedPageExtraction();
+    }
+    throw err;
+  }
+}
+
+export async function fixQuestionWithAi(
+  params: FixQuestionParams
+): Promise<FixQuestionResult> {
+  let response: Response;
+  try {
+    response = await fetch('/api/gemini/fix-question', {
+      method: 'POST',
+      headers: buildGeminiHeaders(),
+      body: JSON.stringify(params),
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new GeminiApiError(
+      `Network error reaching /api/gemini/fix-question: ${msg}`,
+      0,
+      'NETWORK_ERROR'
+    );
+  }
+
+  const payload = await parseBackendGeminiResponse(response, 'QC auto-fix');
+  const rawPatch =
+    payload.patch && typeof payload.patch === 'object'
+      ? (payload.patch as Partial<QuestionRecord>)
+      : {};
+  return {
+    patch: rawPatch,
+    summary: String(payload.summary ?? 'Fixed QC issues.'),
+  };
 }
 
 const SAFE_TRANSLATE_BATCH_SIZE = 3;
@@ -658,6 +762,21 @@ function mergeTranslationsIntoQuestions(
         if (cleanHi && !/[\u0900-\u097F]/.test(cleanHi)) {
           merged[enKey] = cleanHi;
         }
+      }
+    }
+
+    // Safety net: ensure auto-cropped solution <img> diagrams are always preserved in BOTH EN & HI
+    const enImgs = merged.solution_en.match(/<img\b[^>]*\/?>/gi) || [];
+    const hiImgs = merged.solution_hi.match(/<img\b[^>]*\/?>/gi) || [];
+    if (enImgs.length > 0 && hiImgs.length === 0 && merged.solution_hi.trim()) {
+      const candidate = `${merged.solution_hi.trim()}\n${enImgs.join('\n')}`;
+      if (candidate.length <= 45000) {
+        merged.solution_hi = candidate;
+      }
+    } else if (hiImgs.length > 0 && enImgs.length === 0 && merged.solution_en.trim()) {
+      const candidate = `${merged.solution_en.trim()}\n${hiImgs.join('\n')}`;
+      if (candidate.length <= 45000) {
+        merged.solution_en = candidate;
       }
     }
 

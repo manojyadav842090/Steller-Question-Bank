@@ -6,10 +6,11 @@ import {
   extractPersonalKeyFromHeaders,
   getHealthResponse,
   handleExtractPdf,
+  handleFixQuestion,
   handleGenerateChart,
   handleSheetsProxy,
   handleTranslateMissing,
-} from './server/apiHandlers.js';
+} from './api/_lib/apiHandlers.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,6 +42,12 @@ async function startServer() {
   app.post('/api/gemini/translate-missing', async (req, res) => {
     const personalApiKey = extractPersonalKeyFromHeaders(req.headers);
     const result = await handleTranslateMissing(req.body ?? {}, personalApiKey);
+    res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/gemini/fix-question', async (req, res) => {
+    const personalApiKey = extractPersonalKeyFromHeaders(req.headers);
+    const result = await handleFixQuestion(req.body ?? {}, personalApiKey);
     res.status(result.status).json(result.body);
   });
 

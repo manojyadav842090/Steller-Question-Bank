@@ -163,6 +163,7 @@ function parseGeminiError(err, fallbackMessage, usingPersonalKey = false) {
       message: err.message,
       code: err.code,
       retryable: false,
+      modelNotFound: false,
     };
   }
 
@@ -182,7 +183,10 @@ function parseGeminiError(err, fallbackMessage, usingPersonalKey = false) {
       const parsed = JSON.parse(message);
       if (parsed && parsed.error) {
         if (typeof parsed.error.code === 'number') status = parsed.error.code;
-        if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+        if (
+          typeof parsed.error.message === 'string' &&
+          parsed.error.message.trim()
+        ) {
           message = parsed.error.message.trim();
         }
         if (typeof parsed.error.status === 'string') {
@@ -212,6 +216,22 @@ function parseGeminiError(err, fallbackMessage, usingPersonalKey = false) {
         ? `Personal Gemini API key rejected (${status}): ${message}`
         : `Gemini API key authentication failed (${status}): ${message}`,
       retryable: false,
+      modelNotFound: false,
+    };
+  }
+
+  if (
+    status === 404 ||
+    lower.includes('not_found') ||
+    (lower.includes('models/') && lower.includes('not found')) ||
+    lower.includes('is not supported for generatecontent')
+  ) {
+    return {
+      status: 404,
+      code: 'MODEL_NOT_FOUND',
+      message,
+      retryable: true,
+      modelNotFound: true,
     };
   }
 
@@ -228,6 +248,7 @@ function parseGeminiError(err, fallbackMessage, usingPersonalKey = false) {
         ? `Gemini API quota exceeded (429): ${message}`
         : `Shared Gemini API quota exceeded (429): ${message}. Add your personal Gemini API key in Settings to continue immediately.`,
       retryable: true,
+      modelNotFound: false,
     };
   }
 
@@ -243,17 +264,22 @@ function parseGeminiError(err, fallbackMessage, usingPersonalKey = false) {
     lower.includes('fetch failed') ||
     lower.includes('econnreset');
 
-  if (status === 503 || lower.includes('high demand') || lower.includes('overloaded')) {
+  if (
+    status === 503 ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  ) {
     return {
       status: 503,
       code: 'SERVICE_BUSY',
       message: 'AI service is temporarily busy. Please try again in a few seconds.',
       retryable: true,
+      modelNotFound: false,
     };
   }
 
   const safeHttpStatus = status >= 400 && status <= 599 ? status : 500;
-  return { status: safeHttpStatus, message, retryable };
+  return { status: safeHttpStatus, message, retryable, modelNotFound: false };
 }
 
 function adaptConfigForModel(model, rawConfig) {
@@ -282,6 +308,8 @@ function adaptConfigForModel(model, rawConfig) {
 }
 
 async function generateContentWithRetry(ai, params, usingPersonalKey = false) {
+  // Include PERSONAL_KEY_GEMINI_MODEL ('gemini-2.5-flash') as final fallback on server keys too
+  // so deployments using a standard Google AI Studio key in Vercel env vars work cleanly if 4-series returns 404.
   const modelPlan = usingPersonalKey
     ? [
         PERSONAL_KEY_GEMINI_MODEL,
@@ -289,7 +317,12 @@ async function generateContentWithRetry(ai, params, usingPersonalKey = false) {
         GEMINI_FALLBACK_MODEL,
         PERSONAL_KEY_GEMINI_MODEL,
       ]
-    : [GEMINI_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_MODEL];
+    : [
+        GEMINI_MODEL,
+        GEMINI_FALLBACK_MODEL,
+        PERSONAL_KEY_GEMINI_MODEL,
+        GEMINI_MODEL,
+      ];
   let lastError = null;
 
   for (let attempt = 0; attempt < modelPlan.length; attempt++) {
@@ -306,7 +339,7 @@ async function generateContentWithRetry(ai, params, usingPersonalKey = false) {
       const parsed = parseGeminiError(err, 'AI request failed.', usingPersonalKey);
       const isLast = attempt === modelPlan.length - 1;
       const shouldStop =
-        !parsed.retryable ||
+        (!parsed.retryable && !parsed.modelNotFound) ||
         (usingPersonalKey && parsed.code === 'QUOTA_EXCEEDED') ||
         isLast;
 
@@ -318,10 +351,12 @@ async function generateContentWithRetry(ai, params, usingPersonalKey = false) {
       }
 
       console.info(
-        `[gemini] transient ${parsed.status} on ${model}; switching to ${modelPlan[attempt + 1]} (attempt ${attempt + 2}/${modelPlan.length})`
+        `[gemini] ${parsed.modelNotFound ? 'model unavailable (404)' : `transient ${parsed.status}`} on ${model}; switching to ${modelPlan[attempt + 1]} (attempt ${attempt + 2}/${modelPlan.length})`
       );
-      const delayMs = 600 * Math.pow(1.6, attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (!parsed.modelNotFound) {
+        const delayMs = 600 * Math.pow(1.6, attempt);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
     }
   }
 
@@ -386,6 +421,17 @@ function cleanServerPlainText(raw, preserveNewlines = true) {
         .replace(/\n{3,}/g, '\n\n')
         .trim()
     : stripped.replace(/\s+/g, ' ').trim();
+}
+
+function sanitizeNormalizedBox(raw) {
+  if (!Array.isArray(raw) || raw.length !== 4) return undefined;
+  const nums = raw.map((v) => Number(v));
+  if (nums.some((n) => !Number.isFinite(n))) return undefined;
+  const [ymin, xmin, ymax, xmax] = nums.map((n) =>
+    Math.max(0, Math.min(1000, Math.round(n)))
+  );
+  if (ymax - ymin < 25 || xmax - xmin < 25) return undefined;
+  return [ymin, xmin, ymax, xmax];
 }
 
 function buildQuestionObjectSchema() {
@@ -459,7 +505,7 @@ function buildQuestionObjectSchema() {
     },
     image_url: {
       type: Type.STRING,
-      description: 'Image URL if explicitly mentioned, otherwise empty string.',
+      description: 'Image URL, compact HTML <table>, or compact <svg> if applicable, otherwise empty string.',
     },
     opt_a_en: {
       type: Type.STRING,
@@ -547,6 +593,38 @@ function buildQuestionObjectSchema() {
       description:
         'Short label describing the detected visual (e.g., "Bar graph of monthly sales", "Data table of branch loans", "Scanned geometry triangle diagram"), or empty string "" if none.',
     },
+    question_page: {
+      type: Type.INTEGER,
+      description:
+        '1-indexed original PDF page number where this question (or Comp Main passage) appears (or 0 if unknown).',
+    },
+    solution_page: {
+      type: Type.INTEGER,
+      description:
+        '1-indexed original PDF page number where this question\'s solution/explanation appears (or 0 if no solution exists in the PDF).',
+    },
+    question_visual_page: {
+      type: Type.INTEGER,
+      description:
+        '1-indexed PDF page number where the question chart/graph/diagram/figure appears (or 0 if none).',
+    },
+    question_visual_box: {
+      type: Type.ARRAY,
+      items: { type: Type.INTEGER },
+      description:
+        'Tight normalized bounding box [ymin, xmin, ymax, xmax] in 0..1000 coordinates enclosing the question chart/graph/figure on question_visual_page, or empty array [] if none.',
+    },
+    solution_visual_page: {
+      type: Type.INTEGER,
+      description:
+        '1-indexed PDF page number where ANY diagram, figure, Venn diagram, direction map, blood-relation family tree, geometry sketch, seating/circular arrangement figure, dice/mirror/paper-folding figure, chart, graph, or visual image appears INSIDE THE SOLUTION section for this question (or 0 if the solution has no visual image/diagram).',
+    },
+    solution_visual_box: {
+      type: Type.ARRAY,
+      items: { type: Type.INTEGER },
+      description:
+        'Tight normalized bounding box [ymin, xmin, ymax, xmax] in 0..1000 coordinates tightly enclosing the solution diagram/figure/image on solution_visual_page so the app AUTOMATICALLY crops and embeds it into solution_en and solution_hi! Empty array [] if none.',
+    },
   };
 
   const nullableEnumFields = new Set([
@@ -563,6 +641,12 @@ function buildQuestionObjectSchema() {
       ...QUESTION_COLUMNS.filter((col) => !nullableEnumFields.has(col)),
       'has_image',
       'visual_hint',
+      'question_page',
+      'solution_page',
+      'question_visual_page',
+      'question_visual_box',
+      'solution_visual_page',
+      'solution_visual_box',
     ],
   };
 }
@@ -745,6 +829,7 @@ export async function handleExtractPdf(body, personalApiKey = '') {
   try {
     const {
       pdfBase64,
+      pageImages,
       fileName,
       defaultVertical,
       defaultTargetExam,
@@ -758,11 +843,22 @@ export async function handleExtractPdf(body, personalApiKey = '') {
       autoGenerateCharts,
     } = body ?? {};
 
-    if (typeof pdfBase64 !== 'string' || pdfBase64.trim().length === 0) {
+    const hasPdfBase64 =
+      typeof pdfBase64 === 'string' && pdfBase64.trim().length > 0;
+    const validPageImages = Array.isArray(pageImages)
+      ? pageImages.filter(
+          (p) =>
+            p &&
+            typeof p.dataUrl === 'string' &&
+            p.dataUrl.startsWith('data:image/')
+        )
+      : [];
+
+    if (!hasPdfBase64 && validPageImages.length === 0) {
       return { status: 400, body: { error: 'PDF file payload is required.' } };
     }
 
-    if (pdfBase64.length > 22 * 1024 * 1024) {
+    if (hasPdfBase64 && pdfBase64.length > 22 * 1024 * 1024) {
       return {
         status: 413,
         body: {
@@ -770,10 +866,6 @@ export async function handleExtractPdf(body, personalApiKey = '') {
         },
       };
     }
-
-    const cleanBase64 = (
-      pdfBase64.includes(',') ? pdfBase64.split(',')[1] : pdfBase64
-    ).replace(/\s+/g, '');
 
     const vertical =
       typeof defaultVertical === 'string' &&
@@ -825,8 +917,14 @@ export async function handleExtractPdf(body, personalApiKey = '') {
 
     const { ai, usingPersonalKey } = getGeminiClient(personalApiKey);
 
+    const pageNumbersList = validPageImages
+      .map((p, i) => Number(p.pageNumber) || i + 1)
+      .join(', ');
+
     const promptText = [
-      'Extract ALL exam questions from this PDF into the exact Google Sheets JSON schema.',
+      validPageImages.length > 0
+        ? `Extract ALL exam questions from these rendered PDF pages (original PDF page numbers: ${pageNumbersList}) into the exact Google Sheets JSON schema.`
+        : 'Extract ALL exam questions from this PDF into the exact Google Sheets JSON schema.',
       'Context Defaults (use these exact enum strings):',
       `- exam_vertical: "${vertical}" (allowed: ${EXAM_VERTICAL_ENUM.join(', ')})`,
       targetExam
@@ -847,44 +945,69 @@ export async function handleExtractPdf(body, personalApiKey = '') {
       '   - For Comprehension / DI / Puzzle / Seating Arrangement / Caselet sets (one common direction/passage/data table followed by multiple sub-questions):',
       `     a) First emit 1 Main Parent row with alphanumeric question_id (e.g. ${prefix}${String(seqStart).padStart(4, '0')}), parent_id: "", question_type: "Caselet_Set", putting the FULL shared directions/passage/data in question_en / question_hi, leaving opt_a..opt_e empty "" and correct_opt: null.`,
       `     b) Then emit each sub-question as a separate Child row with its own alphanumeric ID (<MAINID>Q1, <MAINID>Q2, e.g. ${prefix}${String(seqStart).padStart(4, '0')}Q1 with NO underscores or symbols), parent_id set strictly to <MAINID>, question_type set to "MCQ_5_Opt" or "MCQ_4_Opt", and its own question text, options, correct_opt, and solution.`,
-      '3. Charts, Graphs, Tables & Diagrams Auto-Detection:',
-      '   - Carefully inspect every page for data tables, bar graphs, pie charts, line graphs, Venn diagrams, geometry figures, mirror/paper-folding figures, or scanned diagrams.',
-      '   - Whenever a question or DI Main Passage depends on ANY visual element, set has_image: true and set visual_hint to a short clear label (e.g., "Bar graph of monthly sales", "Data table of bank loans", "Geometry circle figure"). Otherwise set has_image: false and visual_hint: "".',
+      '3. Charts, Graphs, Tables & Diagrams Auto-Detection (STRICTLY OPTIONAL — ONLY when actually printed in the PDF!):',
+      '   - Images/charts are OPTIONAL on Comprehension / Caselet / Puzzle / RC questions! Many Comp sets (Reading Comprehension passages, word-problem Caselets, Seating Arrangement / Floor / Box Puzzles, Cloze Tests, Parajumbles) are PURE TEXT with NO chart or figure.',
+      '   - For ANY text-only question or Comp Main Passage that does NOT have a printed chart, graph, diagram, figure, or table in the PDF, you MUST set has_image: false, image_url: "", visual_hint: "", question_visual_page: 0, question_visual_box: []. NEVER invent or force a chart/SVG/image if none exists in the PDF!',
+      '   - ONLY when a question or DI Main Passage actually contains/depends on a printed visual element (data table, bar graph, pie chart, line graph, Venn diagram, geometry figure, mirror/paper-folding figure, or scanned diagram), set has_image: true, set visual_hint to a short clear label (e.g., "Bar graph of monthly sales", "Geometry circle figure"), AND set question_visual_page (1-indexed original PDF page number) + question_visual_box ([ymin, xmin, ymax, xmax] normalized 0..1000 tightly around the figure/graph/chart so our app can auto-crop it cleanly from the PDF if needed!).',
       shouldAutoGenCharts
-        ? '   - If the visual is a DATA TABLE or a STANDARD CHART (bar graph, pie chart, line graph) with clearly readable values, generate clean, compact, self-contained HTML <table>...</table> OR crisp vector <svg viewBox="0 0 560 300" xmlns="http://www.w3.org/2000/svg">...</svg> code (STRICTLY under 12,000 characters, light white background, clear dark axis/data labels, no scripts/events) directly inside image_url! For complex visual/geometry/non-verbal reasoning diagrams or blurry scans, leave image_url as "" with has_image: true so the editor knows to crop it from the PDF preview.'
-        : '   - Leave image_url as "" (unless a clean URL is printed) and flag has_image: true with a clear visual_hint so the editor can crop it or generate an AI SVG on demand.',
+        ? '   - If a genuine printed visual IS a DATA TABLE or a STANDARD CHART (bar graph, pie chart, line graph) with clearly readable values, generate clean, compact, self-contained HTML <table>...</table> OR crisp vector <svg viewBox="0 0 560 300" xmlns="http://www.w3.org/2000/svg">...</svg> code (STRICTLY under 12,000 characters, light white background, clear dark axis/data labels, no scripts/events) directly inside image_url AND still provide question_visual_page + question_visual_box. For complex visual/geometry/non-verbal reasoning diagrams or scanned images, leave image_url as "" and provide exact question_visual_page + question_visual_box so the app auto-crops the exact PDF diagram!'
+        : '   - If a genuine printed visual exists, leave image_url as "" (unless a clean URL is printed), set has_image: true with visual_hint, and provide exact question_visual_page + question_visual_box so the app auto-crops it automatically from the PDF.',
       '4. Do NOT fabricate missing translations during initial extraction: if the PDF only contains English, leave question_hi, opt_*_hi, and solution_hi as empty strings "" so our QA reviewer clearly sees missing language warnings. If the PDF only contains Hindi, leave *_en fields empty "". If the PDF is bilingual, extract BOTH English and Hindi cleanly.',
       '5. Strip option prefixes like "(a)", "A.", "1)", "(1)" from opt_a_en..opt_e_en and opt_a_hi..opt_e_hi.',
       '6. Set correct_opt strictly to a single uppercase letter ("A", "B", "C", "D", or "E") if an answer key is present in the PDF; otherwise return null.',
       '7. Infer subject (from allowed list), topic, sub_topic, difficulty ("Easy" | "Moderate" | "Hard" | null), and pyq_source accurately when determinable from the PDF.',
-      '8. Step-by-Step Solutions with Line-by-Line Calculations, Tables & Compact Diagrams (solution_en / solution_hi):',
+      '8. Step-by-Step Solutions, Exact Page Numbers & AUTOMATIC Solution Image/Diagram Extraction:',
+      '   - ALWAYS set question_page (1-indexed original PDF page where this question appears) and solution_page (1-indexed original PDF page where this question\'s solution appears, or 0 if no solution is in the PDF) for EVERY extracted item!',
       '   - Extract step-by-step solutions into solution_en / solution_hi if solutions appear in the PDF; otherwise leave "".',
-      '   - STRICT LINE-BY-LINE FORMATTING: NEVER collapse calculation steps into a single paragraph! Put headings like <b>Solution:</b><br> or <b>हल:</b><br> on their own line, and place EVERY calculation line, formula, bullet point, and final conclusion ("Hence, option (C) is correct." / "अतः, विकल्प (C) सही है।") on its OWN separate line separated by <br> tags so it looks neat, clean, and matches the PDF line-by-line.',
-      '   - PUZZLE / SEATING / DI TABLES: Whenever a Reasoning Puzzle, Floor/Box/Seating Arrangement, Scheduling Puzzle, or DI calculation solution contains a table or grid, format that table as clean, compact HTML (<table class="sol-table"><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table>) directly inside solution_en and solution_hi alongside the line-by-line calculation steps.',
-      '   - SIMPLE SOLUTION DIAGRAMS: Whenever a solution has a simple visual diagram (Direction Sense path map, Blood Relation family tree, or Syllogism Venn diagram), include a compact inline <svg viewBox="0 0 380 200" width="100%" xmlns="http://www.w3.org/2000/svg">...</svg> (white background <rect>, crisp strokes, readable dark labels, no scripts/events) directly inside solution_en and solution_hi.',
-      '   - Keep every solution_en and solution_hi cell string compact (prefer under 10,000 chars, STRICTLY under 45,000 characters) for Google Sheets compatibility.',
+      '   - STRICT LINE-BY-LINE FORMATTING: NEVER collapse calculation steps into a single paragraph! Put headings like <b>Solution:</b><br> or <b>हल:</b><br> on their own line, and place EVERY calculation line, formula, bullet point, and final conclusion ("Hence, option (C) is correct." / "अतः, विकल्प (C) सही है।") on its OWN separate line separated by <br> tags.',
+      '   - PUZZLE / SEATING / DI TABLES: Whenever a Reasoning Puzzle, Floor/Box/Seating Arrangement, Scheduling Puzzle, or DI solution contains a table or grid, format that table as clean HTML (<table class="sol-table"><thead><tr><th>...</th></tr></thead><tbody>...</tbody></table>) directly inside solution_en and solution_hi.',
+      '   - AUTOMATIC SOLUTION IMAGES & DIAGRAMS (HIGHEST PRIORITY!): Inspect the solution section of EVERY single question visually on the PDF page! Whenever a solution contains ANY visual graphic—including a Venn diagram, syllogism circles, geometry triangle/circle/angle sketch, direction-sense path arrows, blood-relation family tree, circular/linear seating diagram, number-line/alligation cross, mirror/water/dice/paper-folding figure, graph, or embedded image—you MUST set solution_visual_page to its 1-indexed original PDF page number AND solution_visual_box to [ymin, xmin, ymax, xmax] (0..1000 normalized coordinates tightly enclosing the ENTIRE diagram including labels/arrows) so our app AUTOMATICALLY crops and embeds it into BOTH solution_en and solution_hi! If a solution is purely text/math with no diagram/image, set solution_visual_page: 0 and solution_visual_box: [].',
+      '   - Keep every solution_en and solution_hi cell string compact (prefer under 10,000 chars, STRICTLY under 45,000 characters).',
       fileName ? `Source PDF filename: ${String(fileName).slice(0, 120)}` : '',
     ]
       .filter(Boolean)
       .join('\n');
 
+    const contentParts = [];
+    if (validPageImages.length > 0) {
+      for (let i = 0; i < validPageImages.length; i++) {
+        const pageItem = validPageImages[i];
+        const pageNum = Number(pageItem.pageNumber) || i + 1;
+        const match = pageItem.dataUrl.match(
+          /^data:(image\/(?:png|jpeg|jpg|webp));base64,(.+)$/i
+        );
+        if (!match) continue;
+        contentParts.push({ text: `--- PDF Page ${pageNum} ---` });
+        contentParts.push({
+          inlineData: {
+            mimeType:
+              match[1].toLowerCase() === 'image/jpg'
+                ? 'image/jpeg'
+                : match[1].toLowerCase(),
+            data: match[2].replace(/\s+/g, ''),
+          },
+        });
+      }
+    } else {
+      const cleanBase64 = (
+        pdfBase64.includes(',') ? pdfBase64.split(',')[1] : pdfBase64
+      ).replace(/\s+/g, '');
+      contentParts.push({
+        inlineData: {
+          mimeType: 'application/pdf',
+          data: cleanBase64,
+        },
+      });
+    }
+    contentParts.push({ text: promptText });
+
     const { response, modelUsed } = await generateContentWithRetry(
       ai,
       {
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'application/pdf',
-                data: cleanBase64,
-              },
-            },
-            { text: promptText },
-          ],
-        },
+        contents: { parts: contentParts },
         config: {
           systemInstruction:
-            'You are an expert Indian competitive exam (SSC, Banking, Railway, UP State) question bank digitizer. Output strictly valid JSON matching the provided schema (supporting SCQ, Comp DI/Puzzle Parent-Child linking via parent_id, strictly alphanumeric question_id/parent_id with no symbols, compact print-ready SVG/HTML table code inside image_url, and clean <table class="sol-table"> + compact inline <svg> diagrams inside solution_en / solution_hi).',
+            'You are an expert Indian competitive exam (SSC, Banking, Railway, UP State) question bank digitizer. Output strictly valid JSON matching the provided schema (supporting SCQ, Comp DI/Puzzle Parent-Child linking via parent_id, strictly alphanumeric question_id/parent_id with no symbols, compact print-ready SVG/HTML table code inside image_url, clean <table class="sol-table"> in solutions, and exact normalized [ymin, xmin, ymax, xmax] 0..1000 bounding boxes for both question_visual_box and solution_visual_box whenever any diagram/image appears in the PDF).',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -940,6 +1063,33 @@ export async function handleExtractPdf(body, personalApiKey = '') {
       sanitized.has_image = Boolean(item?.has_image || sanitized.image_url);
       sanitized.visual_hint =
         typeof item?.visual_hint === 'string' ? item.visual_hint.trim() : '';
+
+      const qTextPage = Number(item?.question_page) || 0;
+      if (qTextPage > 0) {
+        sanitized.question_page = Math.floor(qTextPage);
+      }
+
+      const solTextPage = Number(item?.solution_page) || 0;
+      if (solTextPage > 0) {
+        sanitized.solution_page = Math.floor(solTextPage);
+      }
+
+      const qVisPage = Number(item?.question_visual_page) || 0;
+      const qVisBox = sanitizeNormalizedBox(item?.question_visual_box);
+      if (qVisPage > 0) {
+        sanitized.question_visual_page = Math.floor(qVisPage);
+        if (!sanitized.question_page) sanitized.question_page = Math.floor(qVisPage);
+        if (qVisBox) sanitized.question_visual_box = qVisBox;
+      }
+
+      const solVisPage = Number(item?.solution_visual_page) || 0;
+      const solVisBox = sanitizeNormalizedBox(item?.solution_visual_box);
+      if (solVisPage > 0) {
+        sanitized.solution_visual_page = Math.floor(solVisPage);
+        if (!sanitized.solution_page) sanitized.solution_page = Math.floor(solVisPage);
+        if (solVisBox) sanitized.solution_visual_box = solVisBox;
+      }
+
       return sanitized;
     });
 
@@ -1440,6 +1590,239 @@ export async function handleTranslateMissing(body, personalApiKey = '') {
     );
     console.error(
       '[translate-missing] error:',
+      parsedErr.status,
+      parsedErr.code || '',
+      parsedErr.message
+    );
+    return {
+      status: parsedErr.status,
+      body: { error: parsedErr.message, code: parsedErr.code },
+    };
+  }
+}
+
+export async function handleFixQuestion(body, personalApiKey = '') {
+  try {
+    const { question, issues, parentContext, defaultVertical, defaultStage } =
+      body ?? {};
+    if (!question || typeof question !== 'object') {
+      return {
+        status: 400,
+        body: { error: 'Question object is required to auto-fix QC issues.' },
+      };
+    }
+
+    const issueList = Array.isArray(issues)
+      ? issues.map((s) => String(s)).filter(Boolean)
+      : [];
+
+    const { ai, usingPersonalKey } = getGeminiClient(personalApiKey);
+
+    // Strip any huge embedded base64 data URIs before sending to AI so tokens stay small & fast
+    const stripBase64ForPrompt = (val) =>
+      String(val ?? '')
+        .replace(/data:image\/[^"'\s)]+/gi, '[EMBEDDED_IMAGE]')
+        .slice(0, 6000);
+
+    const compactQuestion = {
+      question_id: String(question.question_id ?? ''),
+      parent_id: String(question.parent_id ?? ''),
+      exam_vertical: String(question.exam_vertical || defaultVertical || 'Banking'),
+      target_exams: String(question.target_exams ?? ''),
+      exam_stage: String(question.exam_stage || defaultStage || ''),
+      subject: String(question.subject ?? ''),
+      topic: String(question.topic ?? ''),
+      sub_topic: String(question.sub_topic ?? ''),
+      difficulty: String(question.difficulty ?? ''),
+      question_type: String(question.question_type ?? ''),
+      question_en: cleanServerPlainText(String(question.question_en ?? ''), true),
+      question_hi: cleanServerPlainText(String(question.question_hi ?? ''), true),
+      opt_a_en: cleanServerPlainText(String(question.opt_a_en ?? ''), false),
+      opt_b_en: cleanServerPlainText(String(question.opt_b_en ?? ''), false),
+      opt_c_en: cleanServerPlainText(String(question.opt_c_en ?? ''), false),
+      opt_d_en: cleanServerPlainText(String(question.opt_d_en ?? ''), false),
+      opt_e_en: cleanServerPlainText(String(question.opt_e_en ?? ''), false),
+      opt_a_hi: cleanServerPlainText(String(question.opt_a_hi ?? ''), false),
+      opt_b_hi: cleanServerPlainText(String(question.opt_b_hi ?? ''), false),
+      opt_c_hi: cleanServerPlainText(String(question.opt_c_hi ?? ''), false),
+      opt_d_hi: cleanServerPlainText(String(question.opt_d_hi ?? ''), false),
+      opt_e_hi: cleanServerPlainText(String(question.opt_e_hi ?? ''), false),
+      correct_opt: String(question.correct_opt ?? ''),
+      solution_en: stripBase64ForPrompt(question.solution_en),
+      solution_hi: stripBase64ForPrompt(question.solution_hi),
+    };
+
+    const prompt = [
+      'You are an expert Indian competitive exam (SSC, Banking, Railway, UP State) QA Editor.',
+      'Fix ALL reported QC issues on this single question cleanly and accurately.',
+      '',
+      `Reported QC Issues to Fix:\n- ${issueList.length > 0 ? issueList.join('\n- ') : 'Fill any missing required fields, metadata, bilingual translations, answer key, or step-by-step solution.'}`,
+      parentContext
+        ? `\nShared Comp Main Passage / DI Data Context:\n${stripBase64ForPrompt(parentContext)}`
+        : '',
+      '',
+      'STRICT RULES:',
+      `1. Allowed enum values ONLY:`,
+      `   - exam_vertical: ${EXAM_VERTICAL_ENUM.join(', ')}`,
+      `   - target_exams: ${TARGET_EXAMS_ENUM.join(', ')}`,
+      `   - exam_stage: ${EXAM_STAGE_ENUM.join(', ')}`,
+      `   - subject: ${SUBJECT_ENUM.join(', ')}`,
+      `   - difficulty: ${DIFFICULTY_ENUM.join(', ')}`,
+      `   - question_type: ${QUESTION_TYPE_ENUM.join(', ')}`,
+      `   - correct_opt: A, B, C, D, or E (leave "" ONLY if this is a Comp Main Passage / Caselet_Set parent row with no options).`,
+      '2. NEVER overwrite existing accurate English/Hindi text unless it is blank or broken — only fill MISSING or INVALID fields!',
+      '3. If correct_opt is missing on an MCQ, solve the question carefully and set the exact right letter (A/B/C/D/E) and provide a clear line-by-line solution_en and solution_hi (separated by <br> tags).',
+      '4. If any Hindi or English question/option/solution field is missing, translate it accurately into standard Indian exam Hindi (Devanagari) or clean English (e.g., "10 km/h" -> "10 किमी/घंटा", "None of these" -> "इनमें से कोई नहीं").',
+      '5. NO HTML tags (<br>, <p>, <b>) in question_en, question_hi, or opt_a..opt_e — plain text only! <br>, <b>, <table class="sol-table"> are allowed ONLY in solution_en / solution_hi.',
+      '6. Return empty string "" for any field that already exists and does NOT need changes.',
+      '',
+      'Current Question JSON:',
+      JSON.stringify(compactQuestion),
+    ].join('\n');
+
+    const { response, modelUsed } = await generateContentWithRetry(
+      ai,
+      {
+        contents: prompt,
+        config: {
+          temperature: 0.1,
+          maxOutputTokens: 8192,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              exam_vertical: { type: Type.STRING },
+              target_exams: { type: Type.STRING },
+              exam_stage: { type: Type.STRING },
+              subject: { type: Type.STRING },
+              topic: { type: Type.STRING },
+              sub_topic: { type: Type.STRING },
+              difficulty: { type: Type.STRING },
+              question_type: { type: Type.STRING },
+              question_en: { type: Type.STRING },
+              question_hi: { type: Type.STRING },
+              opt_a_en: { type: Type.STRING },
+              opt_b_en: { type: Type.STRING },
+              opt_c_en: { type: Type.STRING },
+              opt_d_en: { type: Type.STRING },
+              opt_e_en: { type: Type.STRING },
+              opt_a_hi: { type: Type.STRING },
+              opt_b_hi: { type: Type.STRING },
+              opt_c_hi: { type: Type.STRING },
+              opt_d_hi: { type: Type.STRING },
+              opt_e_hi: { type: Type.STRING },
+              correct_opt: { type: Type.STRING },
+              solution_en: { type: Type.STRING },
+              solution_hi: { type: Type.STRING },
+              fix_summary: { type: Type.STRING },
+            },
+            required: [
+              'exam_vertical',
+              'target_exams',
+              'exam_stage',
+              'subject',
+              'topic',
+              'sub_topic',
+              'difficulty',
+              'question_type',
+              'question_en',
+              'question_hi',
+              'opt_a_en',
+              'opt_b_en',
+              'opt_c_en',
+              'opt_d_en',
+              'opt_e_en',
+              'opt_a_hi',
+              'opt_b_hi',
+              'opt_c_hi',
+              'opt_d_hi',
+              'opt_e_hi',
+              'correct_opt',
+              'solution_en',
+              'solution_hi',
+              'fix_summary',
+            ],
+          },
+        },
+      },
+      usingPersonalKey
+    );
+
+    const rawText = (response.text ?? '').trim();
+    const parsed = safeParseJsonResponse(
+      rawText || '{}',
+      'AI could not generate a valid QC fix response.'
+    );
+
+    const patch = {};
+    const validEnumMap = {
+      exam_vertical: EXAM_VERTICAL_ENUM,
+      target_exams: TARGET_EXAMS_ENUM,
+      exam_stage: EXAM_STAGE_ENUM,
+      subject: SUBJECT_ENUM,
+      difficulty: DIFFICULTY_ENUM,
+      question_type: QUESTION_TYPE_ENUM,
+      correct_opt: CORRECT_OPT_ENUM,
+    };
+
+    for (const [k, allowed] of Object.entries(validEnumMap)) {
+      const val = String(parsed[k] ?? '').trim();
+      if (val && allowed.includes(val)) {
+        patch[k] = val;
+      }
+    }
+
+    for (const k of ['topic', 'sub_topic']) {
+      const val = cleanServerPlainText(String(parsed[k] ?? ''), false);
+      if (val) patch[k] = val;
+    }
+
+    for (const k of ['question_en', 'question_hi']) {
+      const val = cleanServerPlainText(String(parsed[k] ?? ''), true);
+      if (val) patch[k] = val;
+    }
+
+    for (const k of [
+      'opt_a_en',
+      'opt_b_en',
+      'opt_c_en',
+      'opt_d_en',
+      'opt_e_en',
+      'opt_a_hi',
+      'opt_b_hi',
+      'opt_c_hi',
+      'opt_d_hi',
+      'opt_e_hi',
+    ]) {
+      const val = cleanServerPlainText(String(parsed[k] ?? ''), false);
+      if (val) patch[k] = val;
+    }
+
+    for (const k of ['solution_en', 'solution_hi']) {
+      const val = sanitizeServerSolutionHtml(String(parsed[k] ?? ''), 45000);
+      if (val && !val.includes('[EMBEDDED_IMAGE]')) {
+        patch[k] = val;
+      }
+    }
+
+    return {
+      status: 200,
+      body: {
+        model: modelUsed,
+        keySource: usingPersonalKey ? 'personal' : 'server',
+        patch,
+        summary: String(parsed.fix_summary ?? 'Fixed QC issues.').trim(),
+      },
+    };
+  } catch (err) {
+    const usingPersonalKey = Boolean(String(personalApiKey || '').trim());
+    const parsedErr = parseGeminiError(
+      err,
+      'Auto-fix failed for this question.',
+      usingPersonalKey
+    );
+    console.error(
+      '[fix-question] error:',
       parsedErr.status,
       parsedErr.code || '',
       parsedErr.message
