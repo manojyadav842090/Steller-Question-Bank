@@ -1,0 +1,212 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Lora", "Noto Sans Devanagari", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Devanagari", system-ui, sans-serif;
+  --font-hindi: "Noto Sans Devanagari", "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #faf9f6;
+    color: #1c1917;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html.dark,
+  html.dark body {
+    background-color: #111317;
+    color: #f4f4f5;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-hindi {
+  font-family: var(--font-hindi);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp print-ready styling for AI-generated HTML data tables & solution tables (.sol-table) */
+.visual-table-container table,
+.sol-table-wrapper table,
+table.sol-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #1c1917;
+  background-color: #ffffff;
+}
+
+.visual-table-container th,
+.visual-table-container td,
+.sol-table-wrapper th,
+.sol-table-wrapper td,
+table.sol-table th,
+table.sol-table td {
+  border: 1px solid #d6d3d1;
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.visual-table-container thead th,
+.visual-table-container tr:first-child th,
+.sol-table-wrapper thead th,
+.sol-table-wrapper tr:first-child th,
+table.sol-table thead th,
+table.sol-table tr:first-child th {
+  background-color: #f5f3ef;
+  font-weight: 600;
+  color: #1c1917;
+}
+
+.visual-table-container tbody tr:nth-child(even),
+.sol-table-wrapper tbody tr:nth-child(even),
+table.sol-table tbody tr:nth-child(even),
+.rich-solution-editable tbody tr:nth-child(even) {
+  background-color: #faf9f6;
+}
+
+/* Clean PDF-grade formatting for rich solution prose & direct visual editor */
+.rich-solution-content p + p,
+.rich-solution-editable p + p {
+  margin-top: 0.45rem;
+}
+
+.rich-solution-content b,
+.rich-solution-content strong,
+.rich-solution-editable b,
+.rich-solution-editable strong {
+  font-weight: 700;
+}
+
+.rich-solution-content ul,
+.rich-solution-editable ul {
+  list-style-type: disc;
+  padding-left: 1.25rem;
+  margin-top: 0.35rem;
+  margin-bottom: 0.35rem;
+}
+
+.rich-solution-content ol,
+.rich-solution-editable ol {
+  list-style-type: decimal;
+  padding-left: 1.25rem;
+  margin-top: 0.35rem;
+  margin-bottom: 0.35rem;
+}
+
+.rich-solution-editable table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #1c1917;
+  background-color: #ffffff;
+  margin: 0.65rem 0;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.rich-solution-editable th,
+.rich-solution-editable td {
+  border: 1px solid #d6d3d1;
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.rich-solution-editable thead th,
+.rich-solution-editable tr:first-child th {
+  background-color: #f5f3ef;
+  font-weight: 600;
+  color: #1c1917;
+}
+
+.rich-solution-editable img {
+  max-width: 100%;
+  max-height: 15rem;
+  height: auto;
+  border-radius: 0.5rem;
+  margin: 0.5rem auto;
+  display: block;
+}
+
+.rich-solution-editable svg {
+  max-width: 100%;
+  height: auto;
+  margin: 0.5rem auto;
+  display: block;
+  background-color: #ffffff;
+  border-radius: 0.5rem;
+  padding: 0.25rem;
+}
+
+.rich-solution-editable:empty::before {
+  content: attr(data-placeholder);
+  color: #94a3b8;
+  font-style: italic;
+  pointer-events: none;
+}
+
+/* Print-ready A4 styling for one-click PDF export */
+@page {
+  size: A4 portrait;
+  margin: 14mm 15mm 16mm 15mm;
+}
+
+@media print {
+  html,
+  body,
+  html.dark,
+  html.dark body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    height: auto !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-question-block {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .print-page-break {
+    break-before: page;
+    page-break-before: always;
+  }
+
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+}

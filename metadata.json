@@ -1,0 +1,6 @@
+{
+  "name": "ParikshaDesk",
+  "description": "Internal bilingual Question Bank CMS and PDF extraction studio for Railway & UP State, SSC, and Banking & Insurance exam verticals.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
