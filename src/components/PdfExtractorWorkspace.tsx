@@ -1976,6 +1976,7 @@ export const PdfExtractorWorkspace: React.FC<PdfExtractorWorkspaceProps> = ({
                   onApplySolutionToNextFour={() =>
                     handleApplySolutionToNextFour(originalIndex)
                   }
+                  onNotify={onNotify}
                 />
                 </div>
               ))}

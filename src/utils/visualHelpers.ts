@@ -375,6 +375,102 @@ export function cropCanvasToSheetBase64(
   };
 }
 
+/**
+ * Loads a user-selected local image file (PNG, JPG, WebP, GIF, or SVG) and compresses
+ * it to a Google-Sheets-safe Base64 Data URL (or sanitized SVG) strictly under maxChars.
+ */
+export async function compressImageFileToSheetBase64(
+  file: File,
+  options?: { maxWidth?: number; maxChars?: number; initialQuality?: number }
+): Promise<{
+  dataUrl: string;
+  chars: number;
+  width: number;
+  height: number;
+  format: 'webp' | 'jpeg' | 'svg';
+}> {
+  const maxWidth = options?.maxWidth ?? 640;
+  const maxChars = options?.maxChars ?? MAX_BASE64_CHARS;
+  const initialQuality = options?.initialQuality ?? 0.85;
+
+  const fileName = file.name.toLowerCase();
+  const isSvg =
+    file.type === 'image/svg+xml' || fileName.endsWith('.svg');
+
+  if (isSvg) {
+    const rawSvg = await file.text();
+    const cleaned = sanitizeVisualMarkup(rawSvg);
+    if (!cleaned || !cleaned.toLowerCase().includes('<svg')) {
+      throw new Error('The selected SVG file did not contain valid SVG markup.');
+    }
+    if (cleaned.length > maxChars) {
+      throw new Error(
+        `This SVG file is ${cleaned.length.toLocaleString('en-US')} characters, which exceeds the ${maxChars.toLocaleString('en-US')}-char Google Sheets cell limit. Try uploading a PNG or JPG screenshot instead.`
+      );
+    }
+    return {
+      dataUrl: cleaned,
+      chars: cleaned.length,
+      width: 0,
+      height: 0,
+      format: 'svg',
+    };
+  }
+
+  const isRasterImage =
+    file.type.startsWith('image/') ||
+    /\.(png|jpe?g|webp|gif|bmp)$/i.test(fileName);
+  if (!isRasterImage) {
+    throw new Error(
+      'Please select a valid image file (PNG, JPG, WebP, GIF, or SVG).'
+    );
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () =>
+        reject(new Error('Could not decode the selected image file.'));
+      el.src = objectUrl;
+    });
+
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    if (!natW || !natH) {
+      throw new Error('The selected image has invalid dimensions.');
+    }
+
+    const srcCanvas = document.createElement('canvas');
+    srcCanvas.width = natW;
+    srcCanvas.height = natH;
+    const ctx = srcCanvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not initialize canvas to process the uploaded image.');
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, natW, natH);
+    ctx.drawImage(img, 0, 0, natW, natH);
+
+    const compressed = cropCanvasToSheetBase64(
+      srcCanvas,
+      { x: 0, y: 0, width: natW, height: natH },
+      { maxWidth, maxChars, initialQuality }
+    );
+
+    return {
+      dataUrl: compressed.dataUrl,
+      chars: compressed.chars,
+      width: compressed.width,
+      height: compressed.height,
+      format: compressed.format,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 // ============================================================
 // Rich Solution Helpers (Tables, SVGs, & Base64 Images inside solution_en/hi)
 // ============================================================

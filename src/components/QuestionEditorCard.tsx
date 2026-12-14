@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -19,6 +19,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Upload,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -26,6 +27,7 @@ import { QuestionVisualRenderer } from './QuestionVisualRenderer';
 import { RichSolutionEditor } from './RichSolutionEditor';
 import {
   MAX_BASE64_CHARS,
+  compressImageFileToSheetBase64,
   getVisualSizeInfo,
   hasRenderableVisual,
   hasRichSolutionHtml,
@@ -74,6 +76,7 @@ interface QuestionEditorCardProps {
   onGenerateAiSvg?: () => void;
   onApplyChartToNextFour?: () => void;
   onApplySolutionToNextFour?: () => void;
+  onNotify?: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
 export const QuestionEditorCard: React.FC<QuestionEditorCardProps> = ({
@@ -100,11 +103,16 @@ export const QuestionEditorCard: React.FC<QuestionEditorCardProps> = ({
   onGenerateAiSvg,
   onApplyChartToNextFour,
   onApplySolutionToNextFour,
+  onNotify,
 }) => {
   const [expanded, setExpanded] = useState(true);
   const [forceShowOptions, setForceShowOptions] = useState(false);
   const [showRawVisualCode, setShowRawVisualCode] = useState(false);
   const [showRawSolutionCode, setShowRawSolutionCode] = useState(false);
+  const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
+  const [imageUploadError, setImageUploadError] = useState<string | null>(null);
+  const chartFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const visualInfo = getVisualSizeInfo(question.image_url);
   const hasVisualAttached = hasRenderableVisual(question.image_url);
@@ -112,6 +120,43 @@ export const QuestionEditorCard: React.FC<QuestionEditorCardProps> = ({
   const hasRichSolution =
     hasRichSolutionHtml(question.solution_en) ||
     hasRichSolutionHtml(question.solution_hi);
+
+  const handleUploadChartFile = async (file: File | undefined) => {
+    if (!file) return;
+    setImageUploadError(null);
+    setIsUploadingImage(true);
+    try {
+      const result = await compressImageFileToSheetBase64(file, {
+        maxWidth: 640,
+        maxChars: MAX_BASE64_CHARS,
+        initialQuality: 0.85,
+      });
+      onChange({
+        ...question,
+        image_url: result.dataUrl,
+        has_image: true,
+        visual_hint: question.visual_hint || file.name,
+      });
+      const sizeSummary =
+        result.format === 'svg'
+          ? `${result.chars.toLocaleString('en-US')} chars SVG`
+          : `${result.chars.toLocaleString('en-US')} chars · ${result.width}×${result.height} ${result.format.toUpperCase()}`;
+      onNotify?.(
+        'success',
+        `Uploaded chart/graph image (${sizeSummary}) to ${question.question_id || `#${index + 1}`}.`
+      );
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to process the uploaded image.';
+      setImageUploadError(msg);
+      onNotify?.('error', msg);
+    } finally {
+      setIsUploadingImage(false);
+      if (chartFileInputRef.current) {
+        chartFileInputRef.current.value = '';
+      }
+    }
+  };
 
   const validation = validateQuestion(question, allDrafts);
   const isChild = isCompChildQuestion(question);
@@ -753,15 +798,42 @@ export const QuestionEditorCard: React.FC<QuestionEditorCardProps> = ({
 
           {/* 1b. Storage-Free Chart / Diagram / Table Studio (Base64 / SVG / HTML stored in image_url) */}
           <div
-            className={`pt-4 border-t border-slate-100 dark:border-slate-800`}
+            className="pt-4 border-t border-slate-100 dark:border-slate-800"
           >
+            <input
+              ref={chartFileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,.png,.jpg,.jpeg,.webp,.gif,.svg"
+              onChange={(e) => void handleUploadChartFile(e.target.files?.[0])}
+              className="hidden"
+            />
             <div
-              className={`rounded-xl border p-3.5 space-y-3 ${
-                isCropTarget
-                  ? 'border-indigo-400 dark:border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30'
-                  : needsVisualCrop
-                    ? 'border-amber-300 dark:border-amber-700/80 bg-amber-50/40 dark:bg-amber-950/20'
-                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50'
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!isDraggingImage) setIsDraggingImage(true);
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                setIsDraggingImage(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingImage(false);
+                const droppedFile = e.dataTransfer.files?.[0];
+                if (droppedFile) {
+                  void handleUploadChartFile(droppedFile);
+                }
+              }}
+              className={`rounded-xl border p-3.5 space-y-3 transition-colors ${
+                isDraggingImage
+                  ? 'border-[#1e3a5f] dark:border-[#5b8def] bg-indigo-50/70 dark:bg-indigo-950/50 ring-2 ring-indigo-300/70 dark:ring-indigo-700'
+                  : isCropTarget
+                    ? 'border-indigo-400 dark:border-indigo-500 bg-indigo-50/40 dark:bg-indigo-950/30'
+                    : needsVisualCrop
+                      ? 'border-amber-300 dark:border-amber-700/80 bg-amber-50/40 dark:bg-amber-950/20'
+                      : isMainPassage
+                        ? 'border-indigo-200/90 dark:border-indigo-800/70 bg-indigo-50/25 dark:bg-indigo-950/15'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50'
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -769,7 +841,9 @@ export const QuestionEditorCard: React.FC<QuestionEditorCardProps> = ({
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
                       <ImageIcon className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                      Chart / Diagram / Data Table
+                      {isMainPassage
+                        ? 'Comp Chart / Graph / Data Table'
+                        : 'Chart / Diagram / Data Table'}
                     </span>
 
                     {hasVisualAttached && (
@@ -789,7 +863,7 @@ export const QuestionEditorCard: React.FC<QuestionEditorCardProps> = ({
 
                     {needsVisualCrop && (
                       <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
-                        Visual detected in PDF — crop or generate SVG
+                        Visual detected in PDF — upload image, crop, or generate SVG
                       </span>
                     )}
                   </div>
@@ -801,8 +875,31 @@ export const QuestionEditorCard: React.FC<QuestionEditorCardProps> = ({
                   )}
                 </div>
 
-                {/* Action Buttons: Crop from PDF, Generate AI SVG, Apply to Next 4, Remove */}
+                {/* Action Buttons: Upload Image, Crop from PDF, Generate AI SVG, Apply to Next 4, Remove */}
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isUploadingImage}
+                    onClick={() => chartFileInputRef.current?.click()}
+                    title="Upload a chart, graph, table, or diagram image directly from your computer (PNG, JPG, WebP, SVG)"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      isMainPassage && !hasVisualAttached
+                        ? 'bg-[#1e3a5f] dark:bg-[#3b6fd4] text-white border-[#1e3a5f] dark:border-[#3b6fd4] hover:bg-[#162c49] dark:hover:bg-[#315eb8]'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-[#1e3a5f] dark:hover:border-[#5b8def] hover:text-[#1e3a5f] dark:hover:text-[#7da5f2]'
+                    }`}
+                  >
+                    {isUploadingImage ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    {isUploadingImage
+                      ? 'Uploading...'
+                      : hasVisualAttached
+                        ? 'Replace Image'
+                        : 'Upload Image'}
+                  </button>
+
                   {onStartCropFromPdf && (
                     <button
                       type="button"
@@ -856,12 +953,13 @@ export const QuestionEditorCard: React.FC<QuestionEditorCardProps> = ({
                   {question.image_url.trim() && (
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        setImageUploadError(null);
                         onChange({
                           ...question,
                           image_url: '',
-                        })
-                      }
+                        });
+                      }}
                       className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800/80 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 whitespace-nowrap"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -880,6 +978,44 @@ export const QuestionEditorCard: React.FC<QuestionEditorCardProps> = ({
                   </button>
                 </div>
               </div>
+
+              {imageUploadError && (
+                <p className="text-xs font-medium text-rose-700 dark:text-rose-400">
+                  {imageUploadError}
+                </p>
+              )}
+
+              {/* Quick Local File Upload Dropzone on Comp Main (DI/Puzzle) cards or flagged visual cards */}
+              {!hasVisualAttached && (isMainPassage || needsVisualCrop) && (
+                <button
+                  type="button"
+                  disabled={isUploadingImage}
+                  onClick={() => chartFileInputRef.current?.click()}
+                  className={`w-full rounded-xl border-2 border-dashed px-4 py-4 flex flex-col sm:flex-row items-center justify-center gap-3 text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                    isDraggingImage
+                      ? 'border-[#1e3a5f] dark:border-[#5b8def] bg-white/90 dark:bg-slate-900/90'
+                      : 'border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/60 hover:border-[#1e3a5f] dark:hover:border-[#5b8def] hover:bg-white dark:hover:bg-slate-900'
+                  }`}
+                >
+                  <div className="w-9 h-9 rounded-lg bg-[#f0f4f8] dark:bg-[#1e2736] text-[#1e3a5f] dark:text-[#7da5f2] flex items-center justify-center shrink-0">
+                    {isUploadingImage ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Upload className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="text-center sm:text-left">
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      {isDraggingImage
+                        ? 'Drop chart or graph image here'
+                        : 'Click to upload Chart / Graph image from your computer (or drag & drop)'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Supports PNG, JPG, WebP, GIF &amp; SVG · Automatically compressed for Google Sheets &amp; PDF export
+                    </p>
+                  </div>
+                </button>
+              )}
 
               {/* Live Visual Preview */}
               {hasVisualAttached && (

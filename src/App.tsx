@@ -53,6 +53,7 @@ import {
   StellarProcessBadge,
   WebsiteBrandWatermark,
 } from './components/StellarBrand';
+import { AppUpdateNotifier } from './components/AppUpdateNotifier';
 
 const STORAGE_SHEETS_URL_KEY = 'stellar_master_sheets_url_v2';
 const DISCONNECTED_SENTINEL = '__DISCONNECTED__';
@@ -559,12 +560,15 @@ export default function App() {
 
   if (!currentUser) {
     return (
-      <TeamLoginScreen
-        isDark={isDark}
-        sheetsUrl={sheetsUrl}
-        onToggleDark={() => setIsDark((prev) => !prev)}
-        onLoginSuccess={handleLoginSuccess}
-      />
+      <>
+        <TeamLoginScreen
+          isDark={isDark}
+          sheetsUrl={sheetsUrl}
+          onToggleDark={() => setIsDark((prev) => !prev)}
+          onLoginSuccess={handleLoginSuccess}
+        />
+        <AppUpdateNotifier />
+      </>
     );
   }
 
@@ -939,6 +943,8 @@ export default function App() {
           </button>
         </div>
       )}
+      {/* Non-intrusive bottom-right update banner for new Vercel deployments */}
+      <AppUpdateNotifier liftAboveToast={Boolean(toast)} />
     </div>
   );
 }
