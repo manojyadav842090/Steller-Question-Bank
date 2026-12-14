@@ -102,9 +102,19 @@ async function parseBackendGeminiResponse(
     } catch {
       if (response.status === 413) {
         throw new GeminiApiError(
-          `File is too large for the server upload limit during ${actionLabel} (HTTP 413). Please upload a smaller PDF (under 3 MB) or split it into smaller page batches.`,
+          `File is too large for the server upload limit during ${actionLabel} (HTTP 413). Automatically splitting into smaller page batches...`,
           413,
           'PAYLOAD_TOO_LARGE'
+        );
+      }
+      if (
+        response.status === 504 ||
+        /FUNCTION_INVOCATION_TIMEOUT|GATEWAY_TIMEOUT|timed out/i.test(rawText)
+      ) {
+        throw new GeminiApiError(
+          `Server request timed out during ${actionLabel} (HTTP 504). Automatically retrying in smaller page batches...`,
+          504,
+          'TIMEOUT'
         );
       }
       if (response.status === 404 || isHtmlPayload(rawText)) {
@@ -517,41 +527,77 @@ export interface FixQuestionResult {
   summary: string;
 }
 
-async function postExtractPdfRequest(
-  payloadBody: Record<string, unknown>
-): Promise<QuestionRecord[]> {
-  let response: Response;
-  try {
-    response = await fetch('/api/gemini/extract-pdf', {
-      method: 'POST',
-      headers: buildGeminiHeaders(),
-      body: JSON.stringify(payloadBody),
-    });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new GeminiApiError(
-      `Network error reaching /api/gemini/extract-pdf: ${msg}`,
-      0,
-      'NETWORK_ERROR'
-    );
-  }
-
-  const payload = await parseBackendGeminiResponse(response, 'PDF extraction');
-  const rawQuestions = Array.isArray(payload.questions) ? payload.questions : [];
-  return rawQuestions.map((item: Record<string, unknown>) =>
-    normalizeQuestionRecord(item)
+function isTransientRetryableError(err: unknown): boolean {
+  if (!(err instanceof GeminiApiError)) return false;
+  return (
+    err.status === 503 ||
+    err.status === 504 ||
+    err.code === 'SERVICE_BUSY' ||
+    err.code === 'TIMEOUT' ||
+    err.code === 'NETWORK_ERROR'
   );
 }
 
-// Keep raw JSON request safely below Vercel's 4.5 MB serverless body limit (~3.6 MB base64 ≈ 2.7 MB PDF)
-const VERCEL_SAFE_BASE64_LIMIT = 3_600_000;
+async function withTransientRetry<T>(
+  operation: () => Promise<T>,
+  maxAttempts = 3
+): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientRetryableError(err) || attempt === maxAttempts) {
+        throw err;
+      }
+      const delayMs = attempt === 1 ? 1500 : 3000;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
+async function postExtractPdfRequest(
+  payloadBody: Record<string, unknown>,
+  maxAttempts = 2
+): Promise<QuestionRecord[]> {
+  return withTransientRetry(async () => {
+    let response: Response;
+    try {
+      response = await fetch('/api/gemini/extract-pdf', {
+        method: 'POST',
+        headers: buildGeminiHeaders(),
+        body: JSON.stringify(payloadBody),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new GeminiApiError(
+        `Network error reaching /api/gemini/extract-pdf: ${msg}`,
+        0,
+        'NETWORK_ERROR'
+      );
+    }
+
+    const payload = await parseBackendGeminiResponse(response, 'PDF extraction');
+    const rawQuestions = Array.isArray(payload.questions) ? payload.questions : [];
+    return rawQuestions.map((item: Record<string, unknown>) =>
+      normalizeQuestionRecord(item)
+    );
+  }, maxAttempts);
+}
+
+// Keep raw JSON request safely below Vercel's 4.5 MB serverless body limit (~3.4 MB base64 ≈ 2.5 MB PDF)
+const VERCEL_SAFE_BASE64_LIMIT = 3_400_000;
 
 export async function extractQuestionsFromPdf(
   params: ExtractPdfParams
 ): Promise<QuestionRecord[]> {
   const { pdfFile, onBatchProgress, ...serializable } = params;
 
-  const runChunkedPageExtraction = async (): Promise<QuestionRecord[]> => {
+  const runChunkedPageExtraction = async (
+    maxPagesPerBatch = 3
+  ): Promise<QuestionRecord[]> => {
     if (!pdfFile) {
       throw new GeminiApiError(
         'PDF is too large for a single request. Please split the PDF into smaller page batches.',
@@ -559,18 +605,25 @@ export async function extractQuestionsFromPdf(
         'PAYLOAD_TOO_LARGE'
       );
     }
-    const batches = await renderPdfToUploadBatches(pdfFile);
+    const batches = await renderPdfToUploadBatches(
+      pdfFile,
+      2_200_000,
+      maxPagesPerBatch
+    );
     const allExtracted: QuestionRecord[] = [];
     let runningSeq = Math.max(1, Math.floor(params.startSequence || 1));
 
     for (let i = 0; i < batches.length; i++) {
       onBatchProgress?.(i + 1, batches.length);
-      const batchQuestions = await postExtractPdfRequest({
-        ...serializable,
-        pdfBase64: '',
-        pageImages: batches[i],
-        startSequence: runningSeq,
-      });
+      const batchQuestions = await postExtractPdfRequest(
+        {
+          ...serializable,
+          pdfBase64: '',
+          pageImages: batches[i],
+          startSequence: runningSeq,
+        },
+        3
+      );
       allExtracted.push(...batchQuestions);
       const mainCount = batchQuestions.filter((q) => !q.parent_id.trim()).length;
       runningSeq += Math.max(mainCount, 1);
@@ -580,18 +633,27 @@ export async function extractQuestionsFromPdf(
   };
 
   if (pdfFile && params.pdfBase64.length > VERCEL_SAFE_BASE64_LIMIT) {
-    return runChunkedPageExtraction();
+    return runChunkedPageExtraction(3);
   }
 
   try {
-    return await postExtractPdfRequest(serializable);
+    return await postExtractPdfRequest(serializable, 2);
   } catch (err: unknown) {
-    if (
-      pdfFile &&
+    const shouldFallbackToPageBatches =
+      Boolean(pdfFile) &&
       err instanceof GeminiApiError &&
-      (err.status === 413 || err.code === 'PAYLOAD_TOO_LARGE')
-    ) {
-      return runChunkedPageExtraction();
+      (err.status === 413 ||
+        err.status === 502 ||
+        err.status === 503 ||
+        err.status === 504 ||
+        err.code === 'PAYLOAD_TOO_LARGE' ||
+        err.code === 'TIMEOUT' ||
+        err.code === 'SERVICE_BUSY' ||
+        err.code === 'MAX_TOKENS' ||
+        err.code === 'JSON_PARSE_ERROR');
+
+    if (shouldFallbackToPageBatches) {
+      return runChunkedPageExtraction(3);
     }
     throw err;
   }
@@ -600,31 +662,33 @@ export async function extractQuestionsFromPdf(
 export async function fixQuestionWithAi(
   params: FixQuestionParams
 ): Promise<FixQuestionResult> {
-  let response: Response;
-  try {
-    response = await fetch('/api/gemini/fix-question', {
-      method: 'POST',
-      headers: buildGeminiHeaders(),
-      body: JSON.stringify(params),
-    });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new GeminiApiError(
-      `Network error reaching /api/gemini/fix-question: ${msg}`,
-      0,
-      'NETWORK_ERROR'
-    );
-  }
+  return withTransientRetry(async () => {
+    let response: Response;
+    try {
+      response = await fetch('/api/gemini/fix-question', {
+        method: 'POST',
+        headers: buildGeminiHeaders(),
+        body: JSON.stringify(params),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new GeminiApiError(
+        `Network error reaching /api/gemini/fix-question: ${msg}`,
+        0,
+        'NETWORK_ERROR'
+      );
+    }
 
-  const payload = await parseBackendGeminiResponse(response, 'QC auto-fix');
-  const rawPatch =
-    payload.patch && typeof payload.patch === 'object'
-      ? (payload.patch as Partial<QuestionRecord>)
-      : {};
-  return {
-    patch: rawPatch,
-    summary: String(payload.summary ?? 'Fixed QC issues.'),
-  };
+    const payload = await parseBackendGeminiResponse(response, 'QC auto-fix');
+    const rawPatch =
+      payload.patch && typeof payload.patch === 'object'
+        ? (payload.patch as Partial<QuestionRecord>)
+        : {};
+    return {
+      patch: rawPatch,
+      summary: String(payload.summary ?? 'Fixed QC issues.'),
+    };
+  }, 2);
 }
 
 const SAFE_TRANSLATE_BATCH_SIZE = 3;
@@ -787,28 +851,30 @@ function mergeTranslationsIntoQuestions(
 async function runSingleTranslationBatch(
   batch: QuestionRecord[]
 ): Promise<QuestionRecord[]> {
-  let response: Response;
-  try {
-    response = await fetch('/api/gemini/translate-missing', {
-      method: 'POST',
-      headers: buildGeminiHeaders(),
-      body: JSON.stringify({ questions: batch }),
-    });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new GeminiApiError(
-      `Network error reaching /api/gemini/translate-missing: ${msg}`,
-      0,
-      'NETWORK_ERROR'
-    );
-  }
+  return withTransientRetry(async () => {
+    let response: Response;
+    try {
+      response = await fetch('/api/gemini/translate-missing', {
+        method: 'POST',
+        headers: buildGeminiHeaders(),
+        body: JSON.stringify({ questions: batch }),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new GeminiApiError(
+        `Network error reaching /api/gemini/translate-missing: ${msg}`,
+        0,
+        'NETWORK_ERROR'
+      );
+    }
 
-  const payload = await parseBackendGeminiResponse(response, 'auto-translation');
-  const translations = Array.isArray(payload.translations)
-    ? (payload.translations as Record<string, unknown>[])
-    : [];
+    const payload = await parseBackendGeminiResponse(response, 'auto-translation');
+    const translations = Array.isArray(payload.translations)
+      ? (payload.translations as Record<string, unknown>[])
+      : [];
 
-  return mergeTranslationsIntoQuestions(batch, translations);
+    return mergeTranslationsIntoQuestions(batch, translations);
+  }, 3);
 }
 
 function isFatalApiKeyOrQuotaError(err: unknown): boolean {
@@ -853,29 +919,31 @@ export async function translateMissingLanguages(
 export async function generateAiChartMarkup(
   params: GenerateChartParams
 ): Promise<GenerateChartResult> {
-  let response: Response;
-  try {
-    response = await fetch('/api/gemini/generate-chart', {
-      method: 'POST',
-      headers: buildGeminiHeaders(),
-      body: JSON.stringify(params),
-    });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new GeminiApiError(
-      `Network error reaching /api/gemini/generate-chart: ${msg}`,
-      0,
-      'NETWORK_ERROR'
-    );
-  }
+  return withTransientRetry(async () => {
+    let response: Response;
+    try {
+      response = await fetch('/api/gemini/generate-chart', {
+        method: 'POST',
+        headers: buildGeminiHeaders(),
+        body: JSON.stringify(params),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new GeminiApiError(
+        `Network error reaching /api/gemini/generate-chart: ${msg}`,
+        0,
+        'NETWORK_ERROR'
+      );
+    }
 
-  const payload = await parseBackendGeminiResponse(response, 'AI chart generation');
-  return {
-    markup: String(payload.markup ?? ''),
-    chartType: String(payload.chartType ?? 'Chart'),
-    summary: String(payload.summary ?? 'Generated chart markup.'),
-    charCount: Number(payload.charCount ?? String(payload.markup ?? '').length),
-  };
+    const payload = await parseBackendGeminiResponse(response, 'AI chart generation');
+    return {
+      markup: String(payload.markup ?? ''),
+      chartType: String(payload.chartType ?? 'Chart'),
+      summary: String(payload.summary ?? 'Generated chart markup.'),
+      charCount: Number(payload.charCount ?? String(payload.markup ?? '').length),
+    };
+  }, 2);
 }
 
 export async function pushQuestionsToSheet(

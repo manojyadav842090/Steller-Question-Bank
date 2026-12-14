@@ -3,6 +3,12 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 export const GEMINI_MODEL = 'gemini-4-hydrogen';
 export const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 export const PERSONAL_KEY_GEMINI_MODEL = 'gemini-2.5-flash';
+export const PUBLIC_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+];
+const unavailableModelsCache = new Set();
 export const DEFAULT_MASTER_SHEETS_URL =
   'https://script.google.com/macros/s/AKfycbzf45NuKQAwW_zKAKHY--RviXuKpfxqmq11SPbyfsDjO1Ro_o8ZEi1Z2JAqh0471wbBQg/exec';
 
@@ -267,12 +273,13 @@ function parseGeminiError(err, fallbackMessage, usingPersonalKey = false) {
   if (
     status === 503 ||
     lower.includes('high demand') ||
-    lower.includes('overloaded')
+    lower.includes('overloaded') ||
+    lower.includes('unavailable')
   ) {
     return {
       status: 503,
       code: 'SERVICE_BUSY',
-      message: 'AI service is temporarily busy. Please try again in a few seconds.',
+      message: `AI service is temporarily busy (503): ${message.slice(0, 180)}`,
       retryable: true,
       modelNotFound: false,
     };
@@ -302,31 +309,50 @@ function adaptConfigForModel(model, rawConfig) {
           : ThinkingLevel.LOW,
       };
     }
+  } else if (model.startsWith('gemini-2.0-')) {
+    // Gemini 2.0 Flash does not accept thinkingConfig
+    delete config.thinkingConfig;
+  } else if (model.includes('2.5-pro')) {
+    // Gemini 2.5 Pro does not support thinkingBudget: 0
+    if (
+      config.thinkingConfig &&
+      'thinkingBudget' in config.thinkingConfig &&
+      Number(config.thinkingConfig.thinkingBudget) === 0
+    ) {
+      delete config.thinkingConfig;
+    }
   }
 
   return config;
 }
 
 async function generateContentWithRetry(ai, params, usingPersonalKey = false) {
-  // Include PERSONAL_KEY_GEMINI_MODEL ('gemini-2.5-flash') as final fallback on server keys too
-  // so deployments using a standard Google AI Studio key in Vercel env vars work cleanly if 4-series returns 404.
-  const modelPlan = usingPersonalKey
+  // Use separate serving pools so if gemini-2.5-flash experiences high demand (503) on Vercel,
+  // requests immediately succeed on gemini-2.5-flash-lite or gemini-2.0-flash without hanging.
+  const rawPlan = usingPersonalKey
     ? [
-        PERSONAL_KEY_GEMINI_MODEL,
-        GEMINI_MODEL,
-        GEMINI_FALLBACK_MODEL,
-        PERSONAL_KEY_GEMINI_MODEL,
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+        'gemini-2.0-flash',
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
       ]
     : [
         GEMINI_MODEL,
         GEMINI_FALLBACK_MODEL,
-        PERSONAL_KEY_GEMINI_MODEL,
-        GEMINI_MODEL,
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+        'gemini-2.0-flash',
       ];
-  let lastError = null;
 
-  for (let attempt = 0; attempt < modelPlan.length; attempt++) {
-    const model = modelPlan[attempt];
+  const modelPlan = rawPlan.filter((m) => !unavailableModelsCache.has(m));
+  const activePlan = modelPlan.length > 0 ? modelPlan : rawPlan;
+  let lastError = null;
+  const attemptedModels = [];
+
+  for (let attempt = 0; attempt < activePlan.length; attempt++) {
+    const model = activePlan[attempt];
+    attemptedModels.push(model);
     try {
       const response = await ai.models.generateContent({
         ...params,
@@ -337,25 +363,48 @@ async function generateContentWithRetry(ai, params, usingPersonalKey = false) {
     } catch (err) {
       lastError = err;
       const parsed = parseGeminiError(err, 'AI request failed.', usingPersonalKey);
-      const isLast = attempt === modelPlan.length - 1;
-      const shouldStop =
-        (!parsed.retryable && !parsed.modelNotFound) ||
-        (usingPersonalKey && parsed.code === 'QUOTA_EXCEEDED') ||
-        isLast;
+      if (parsed.modelNotFound) {
+        unavailableModelsCache.add(model);
+      }
+
+      const isLast = attempt === activePlan.length - 1;
+      const isModelConfigReject =
+        parsed.status === 400 &&
+        /thinking|budget|schema|unsupported|invalid argument/i.test(parsed.message);
+
+      // On 429 quota exceeded on one model (e.g. 2.5-flash RPM), allow trying another model pool
+      // like 2.5-flash-lite or 2.0-flash before giving up!
+      const canFallbackModel =
+        parsed.retryable ||
+        parsed.modelNotFound ||
+        isModelConfigReject ||
+        parsed.code === 'QUOTA_EXCEEDED';
+
+      const shouldStop = !canFallbackModel || isLast;
 
       if (shouldStop) {
         console.error(
-          `[gemini] final attempt ${attempt + 1}/${modelPlan.length} on ${model} failed (${parsed.status}): ${parsed.message}`
+          `[gemini] final attempt ${attempt + 1}/${activePlan.length} on ${model} failed (${parsed.status}): ${parsed.message}`
         );
+        if (parsed.code === 'SERVICE_BUSY') {
+          const uniqueTried = Array.from(new Set(attemptedModels)).join(', ');
+          throw new GeminiRouteError(
+            `AI models (${uniqueTried}) are temporarily busy right now (503). Please click retry in a few seconds.`,
+            503,
+            'SERVICE_BUSY'
+          );
+        }
         throw err;
       }
 
+      const nextModel = activePlan[attempt + 1];
       console.info(
-        `[gemini] ${parsed.modelNotFound ? 'model unavailable (404)' : `transient ${parsed.status}`} on ${model}; switching to ${modelPlan[attempt + 1]} (attempt ${attempt + 2}/${modelPlan.length})`
+        `[gemini] ${parsed.modelNotFound ? 'model unavailable (404)' : `status ${parsed.status}`} on ${model}; switching to ${nextModel} (attempt ${attempt + 2}/${activePlan.length})`
       );
-      if (!parsed.modelNotFound) {
-        const delayMs = 600 * Math.pow(1.6, attempt);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (!parsed.modelNotFound && nextModel === model) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+      } else if (!parsed.modelNotFound) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
       }
     }
   }
@@ -1006,6 +1055,9 @@ export async function handleExtractPdf(body, personalApiKey = '') {
       {
         contents: { parts: contentParts },
         config: {
+          temperature: 0.1,
+          maxOutputTokens: 16384,
+          thinkingConfig: { thinkingBudget: 0 },
           systemInstruction:
             'You are an expert Indian competitive exam (SSC, Banking, Railway, UP State) question bank digitizer. Output strictly valid JSON matching the provided schema (supporting SCQ, Comp DI/Puzzle Parent-Child linking via parent_id, strictly alphanumeric question_id/parent_id with no symbols, compact print-ready SVG/HTML table code inside image_url, clean <table class="sol-table"> in solutions, and exact normalized [ymin, xmin, ymax, xmax] 0..1000 bounding boxes for both question_visual_box and solution_visual_box whenever any diagram/image appears in the PDF).',
           responseMimeType: 'application/json',
@@ -1023,6 +1075,15 @@ export async function handleExtractPdf(body, personalApiKey = '') {
       },
       usingPersonalKey
     );
+
+    const finishReason = response.candidates?.[0]?.finishReason;
+    if (finishReason === 'MAX_TOKENS') {
+      throw new GeminiRouteError(
+        'PDF output exceeded single-pass token limit (MAX_TOKENS). Automatically splitting into smaller page batches...',
+        502,
+        'MAX_TOKENS'
+      );
+    }
 
     const rawText = (response.text ?? '').trim();
     if (!rawText) {
